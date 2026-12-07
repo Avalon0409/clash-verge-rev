@@ -616,3 +616,116 @@ export async function checkMediaUnlock(onComplete: Channel<UnlockItem>) {
 export async function checkMediaUnlockItem(name: string) {
   return invoke<UnlockItem>('check_media_unlock_item', { name })
 }
+
+export interface AuditProfile {
+  uid: string
+  name: string
+  nodes: string[]
+  revision: string
+  warnings: string[]
+}
+export interface AuditNode {
+  profile_uid: string
+  node_name: string
+  snapshot_revision: string
+}
+export interface AuditReport {
+  entry_countries?: string[]
+  entry_db_available?: boolean
+  score_min: number
+  score_max: number
+  score_version: number
+  checked_at: number
+  scores: {
+    key: string
+    earned: number
+    possible: number
+    unknown: number
+    reason: string
+    evidence: string
+  }[]
+  ms: number | null
+  country: string | null
+  hosting: boolean | null
+  proxy: boolean | null
+  ip_class?: string | null
+  unreachable: boolean
+  cf_source: string
+  cf_ip: string | null
+  challenge: boolean | null
+  google_country: string | null
+  restricted: boolean
+  drift: boolean
+  consistent: number | null
+  ping_reset: boolean
+  gemini_ok: boolean | null
+  gemini_region?: string | null
+  gemini_reason?: string | null
+  gpt_ok: boolean | null
+  claude_ok: boolean | null
+  nf: number | null
+  media: { name: string; status: string; region: string | null }[]
+  netflix: Record<
+    'original' | 'licensed',
+    {
+      title_id: string
+      http_status: number | null
+      catalog_page: boolean
+      region: string | null
+    }
+  >
+  ip: string | null
+  asn: string | null
+  isp: string | null
+  city: string | null
+  ordinary_ip: string | null
+  ordinary: string | null
+  cf: string | null
+  colo: string | null
+  gpt: string | null
+  claude: string | null
+  gpt_ip: string | null
+  claude_ip: string | null
+  google_status: number | null
+  google_api: number | null
+  gpt_status: number | null
+  claude_status: number | null
+  ping_status: number | null
+  github: number | null
+}
+export function auditScore(r: AuditReport) {
+  return r.score_min === r.score_max
+    ? String(r.score_min)
+    : [r.score_min, r.score_max].join('–')
+}
+
+export type AuditEvent = { run_id: number } & (
+  | { kind: 'Started'; total: number }
+  | { kind: 'NodeFinished'; node: AuditNode; report: AuditReport }
+  | { kind: 'Finished'; status: string; error?: string }
+)
+export const listAuditNodes = (profileUids: string[] = []) =>
+  invoke<{ current: string | null; profiles: AuditProfile[] }>(
+    'list_audit_nodes',
+    { profileUids },
+  )
+export const startNodeAudit = (
+  nodes: AuditNode[],
+  events: Channel<AuditEvent>,
+) => invoke<number>('start_node_audit', { nodes, events })
+export const cancelNodeAudit = (runId: number) =>
+  invoke<void>('cancel_node_audit', { runId })
+export const selectAuditNode = (
+  expectedProfileUid: string,
+  nodeName: string,
+  group?: string,
+) =>
+  invoke<{ selected: boolean; groups: string[] }>('select_audit_node', {
+    expectedProfileUid,
+    nodeName,
+    group,
+  })
+export const checkLocalLeak = () =>
+  invoke<{ ipv4: string | null; ipv6: string | null; dns: string }>(
+    'check_local_leak',
+  )

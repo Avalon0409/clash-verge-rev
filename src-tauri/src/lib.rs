@@ -231,6 +231,11 @@ mod app_init {
             cmd::get_unlock_items,
             cmd::check_media_unlock,
             cmd::check_media_unlock_item,
+            cmd::node_audit::list_audit_nodes,
+            cmd::node_audit::start_node_audit,
+            cmd::node_audit::cancel_node_audit,
+            cmd::node_audit::select_audit_node,
+            cmd::node_audit::check_local_leak,
         ]
     }
 }
@@ -318,6 +323,10 @@ pub fn run() -> std::process::ExitCode {
                 logging!(debug, Type::Setup, "开始应用初始化...");
                 if let Err(e) = app_init::setup_autostart(app) {
                     logging!(error, Type::Setup, "Failed to setup autostart: {}", e);
+                }
+
+                if let Err(error) = cmd::node_audit::recover_orphan() {
+                    logging!(warn, Type::Setup, "Audit helper recovery: {error}");
                 }
 
                 app_init::setup_deep_links(app);
@@ -487,6 +496,7 @@ pub fn run() -> std::process::ExitCode {
             });
         }
         tauri::RunEvent::Exit => {
+            AsyncHandler::block_on(cmd::node_audit::shutdown());
             // Windows session ending currently reaches Tao as WM_ENDSESSION and
             // destroys the loop without a preventable ExitRequested event.
             if !handle::Handle::global().is_exiting() {

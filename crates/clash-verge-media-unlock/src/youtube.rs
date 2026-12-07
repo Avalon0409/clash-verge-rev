@@ -17,9 +17,12 @@ pub(super) async fn check_youtube_premium(client: &Client) -> UnlockItem {
         return UnlockItem::checked(YOUTUBE_PREMIUM_NAME, "Failed", None);
     };
 
-    let region = extract_region(&body).map(|code| UnlockItem::region_label(&code));
+    let yt_status = determine_status(status, &body);
+    let region = extract_region(&body)
+        .filter(|code| !(yt_status == "No" && code == "US"))
+        .map(|code| UnlockItem::region_label(&code));
 
-    UnlockItem::checked(YOUTUBE_PREMIUM_NAME, determine_status(status, &body), region)
+    UnlockItem::checked(YOUTUBE_PREMIUM_NAME, yt_status, region)
 }
 
 fn determine_status(status: StatusCode, body: &str) -> &'static str {

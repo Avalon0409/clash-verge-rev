@@ -888,7 +888,7 @@ async fn apply_dns_settings(
 }
 
 /// Returns the enhanced profile, its original keys, script logs, and DNS override decision.
-async fn enhance_profile(
+pub(crate) async fn enhance_profile(
     profiles: &IProfiles,
     notify: bool,
 ) -> Result<(Mapping, HashSet<String>, HashMap<String, ResultLog>, DnsOverrideState)> {

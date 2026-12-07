@@ -1,127 +1,105 @@
 use std::time::Duration;
 
-use reqwest::{Client, StatusCode};
-use serde::Deserialize;
-
-use clash_verge_logging::{Type, logging};
+use reqwest::{Client, Url};
+use serde::Serialize;
 
 use super::UnlockItem;
 
 pub(crate) const NETFLIX_NAME: &str = "Netflix";
 
-const TIMEOUT: Duration = Duration::from_secs(30);
-
-#[derive(Deserialize)]
-struct FastResponse {
-    targets: Vec<FastTarget>,
+#[derive(Serialize)]
+pub struct NetflixTitle {
+    pub title_id: &'static str,
+    pub http_status: Option<u16>,
+    pub catalog_page: bool,
+    pub region: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct FastTarget {
-    location: FastLocation,
+#[derive(Serialize)]
+pub struct NetflixCatalog {
+    pub licensed: NetflixTitle,
+    pub original: NetflixTitle,
 }
 
-#[derive(Deserialize)]
-struct FastLocation {
-    country: String,
+impl NetflixCatalog {
+    pub fn status(&self) -> &'static str {
+        if self.licensed.catalog_page {
+            "Yes"
+        } else if self.licensed.http_status == Some(404) && self.original.catalog_page {
+            "Originals Only"
+        } else if self.licensed.http_status == Some(404) && self.original.http_status == Some(404) {
+            "No"
+        } else {
+            "Failed"
+        }
+    }
 }
 
-fn item(status: impl Into<String>) -> UnlockItem {
-    UnlockItem::checked(NETFLIX_NAME, status, None)
+fn observe_title(id: &'static str, response: Option<(u16, &Url)>) -> NetflixTitle {
+    let mut result = NetflixTitle {
+        title_id: id,
+        http_status: response.map(|(status, _)| status),
+        catalog_page: false,
+        region: None,
+    };
+    if let Some((200, url)) = response
+        && url.host_str() == Some("www.netflix.com")
+        && url.path().trim_end_matches('/').ends_with(&format!("/title/{id}"))
+    {
+        result.catalog_page = true;
+        result.region = url.path_segments().and_then(|mut path| {
+            let code = path.next()?.split('-').next()?.to_ascii_uppercase();
+            rust_iso3166::from_alpha2(&code).map(|country| country.alpha2.to_owned())
+        });
+    }
+    result
+}
+
+async fn check_title(client: &Client, id: &'static str) -> NetflixTitle {
+    let response = client
+        .get(format!("https://www.netflix.com/title/{id}"))
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .ok();
+    observe_title(id, response.as_ref().map(|r| (r.status().as_u16(), r.url())))
+}
+
+pub async fn netflix_catalog(client: &Client) -> NetflixCatalog {
+    let (licensed, original) = tokio::join!(check_title(client, "81280792"), check_title(client, "80018499"));
+    NetflixCatalog { licensed, original }
 }
 
 pub(super) async fn check_netflix(client: &Client) -> UnlockItem {
-    let cdn = check_netflix_cdn(client).await;
-    if cdn.status == "Yes" || cdn.status.starts_with("No") {
-        return cdn;
-    }
-
-    let (r1, r2) = tokio::join!(check_title(client, "81280792"), check_title(client, "70143836"),);
-
-    let (Ok(status1), Ok(status2)) = (r1, r2) else {
-        return item("Failed");
-    };
-
-    if status1 == StatusCode::NOT_FOUND && status2 == StatusCode::NOT_FOUND {
-        return item("Originals Only");
-    }
-
-    if status1 == StatusCode::FORBIDDEN || status2 == StatusCode::FORBIDDEN {
-        return item("No");
-    }
-
-    if [status1, status2]
-        .iter()
-        .any(|s| matches!(*s, StatusCode::OK | StatusCode::MOVED_PERMANENTLY))
-    {
-        return check_region(client).await;
-    }
-
-    item(format!("Failed (状态码: {status1}_{status2})"))
+    let catalog = netflix_catalog(client).await;
+    let region = catalog.licensed.region.as_ref().or(catalog.original.region.as_ref());
+    UnlockItem::checked(
+        NETFLIX_NAME,
+        catalog.status(),
+        region.map(|code| UnlockItem::region_label(code)),
+    )
 }
 
-async fn check_title(client: &Client, id: &str) -> reqwest::Result<StatusCode> {
-    client
-        .get(format!("https://www.netflix.com/title/{id}"))
-        .timeout(TIMEOUT)
-        .send()
-        .await
-        .map(|res| res.status())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-async fn check_region(client: &Client) -> UnlockItem {
-    let response = match client
-        .get("https://www.netflix.com/title/80018499")
-        .timeout(TIMEOUT)
-        .send()
-        .await
-    {
-        Ok(res) => res,
-        Err(e) => {
-            logging!(error, Type::Network, "获取 Netflix 区域信息失败: {e}");
-            return item("Yes (但无法获取区域)");
-        }
-    };
-
-    let region = response
-        .headers()
-        .get("location")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|location| location.split('/').nth(3))
-        .and_then(|region| region.split('-').next())
-        .filter(|region| !region.is_empty())
-        .unwrap_or("us");
-
-    UnlockItem::checked_region(NETFLIX_NAME, "Yes", region)
-}
-
-async fn check_netflix_cdn(client: &Client) -> UnlockItem {
-    let response = match client
-        .get("https://api.fast.com/netflix/speedtest/v2?https=true&token=YXNkZmFzZGxmbnNkYWZoYXNkZmhrYWxm&urlCount=5")
-        .timeout(TIMEOUT)
-        .send()
-        .await
-    {
-        Ok(res) => res,
-        Err(e) => {
-            logging!(error, Type::Network, "Fast.com API 请求失败: {e}");
-            return item("Failed (CDN API)");
-        }
-    };
-
-    if response.status() == StatusCode::FORBIDDEN {
-        return item("No (IP Banned By Netflix)");
-    }
-
-    match response.json::<FastResponse>().await {
-        Ok(data) => data
-            .targets
-            .first()
-            .map(|target| UnlockItem::checked_region(NETFLIX_NAME, "Yes", &target.location.country))
-            .unwrap_or_else(|| item("Unknown")),
-        Err(e) => {
-            logging!(error, Type::Network, "解析 Fast.com API 响应失败: {e}");
-            item("Failed (解析错误)")
-        }
+    #[test]
+    fn only_title_pages_establish_catalog_access() -> Result<(), Box<dyn std::error::Error>> {
+        let original = Url::parse("https://www.netflix.com/jp-en/title/80018499")?;
+        let login = Url::parse("https://www.netflix.com/login")?;
+        let mut catalog = NetflixCatalog {
+            licensed: observe_title("81280792", Some((200, &login))),
+            original: observe_title("80018499", Some((200, &original))),
+        };
+        assert_eq!(catalog.status(), "Failed");
+        assert_eq!(catalog.original.region.as_deref(), Some("JP"));
+        catalog.licensed = observe_title("81280792", Some((404, &login)));
+        assert_eq!(catalog.status(), "Originals Only");
+        let licensed = Url::parse("https://www.netflix.com/title/81280792")?;
+        catalog.licensed = observe_title("81280792", Some((200, &licensed)));
+        assert_eq!(catalog.status(), "Yes");
+        assert!(catalog.licensed.region.is_none());
+        Ok(())
     }
 }

@@ -1,8 +1,14 @@
+## v2.5.15
+
+- 全订阅节点体检支持入口识别、原生测速、出口分流对照与单节点补测。
+- 改进 Windows 物理网络隔离、跨平台地区显示和选点后的首页刷新。
+
 ## v2.5.14
 
 <details>
 <summary><strong> 🐞 修复问题 </strong></summary>
 
+- 修复 Netflix 目录检测将测速服务可达误报为非自制片可见的问题。
 - Bundle patched core `v1.19.32-app-dns-10`: exclude active TUN DNS endpoints before building upstream resolvers and reject policies left empty after filtering.
 - Remove implicit half-deadline system DNS fallback on enabled subscription profiles so slow public DoH lookups honor the full deadline without falling back to polluted local answers.
 - Resolve `DIRECT` leaf exits with the profile's `direct-nameserver` and skip final lookups for `REJECT`/`REJECT-DROP` exits.
@@ -13,6 +19,8 @@
 - macOS: parse native resolvers per record, exclude Clash-owned `ClashVergeTunDNS-*` endpoints while preserving Wi-Fi/VPN split DNS, route explicit native upstreams via `DIRECT`, and refresh native DNS on network changes.
 
 </details>
+
+
 
 <details>
 <summary><strong> 🚀 优化改进 </strong></summary>

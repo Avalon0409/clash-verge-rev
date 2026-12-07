@@ -19,6 +19,8 @@ mod types;
 mod utils;
 mod youtube;
 
+pub use gemini::{GeminiWeb, gemini_web};
+pub use netflix::{NetflixCatalog, NetflixTitle, netflix_catalog};
 pub use types::UnlockItem;
 
 const MAX_CONCURRENT_CHECKS: usize = 4;

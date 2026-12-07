@@ -608,6 +608,14 @@ pub(crate) fn supersede_selected_activation() {
     ACTIVATE_SELECTED_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
+pub(crate) async fn finish_selected_activation() {
+    supersede_selected_activation();
+    let pending = ACTIVATE_SELECTED_TASK.lock().take();
+    if let Some(pending) = pending {
+        let _ = pending.await;
+    }
+}
+
 fn is_activation_current(generation: u64) -> bool {
     ACTIVATE_SELECTED_GENERATION.load(Ordering::Acquire) == generation
 }
@@ -723,10 +731,24 @@ where
 
 /// Records a backend-made selection so the next core start restores it.
 pub(crate) async fn record_selected_node(group_name: &str, node: &str) -> Result<()> {
+    record_selection_for_profile(None, group_name, node).await
+}
+
+pub(crate) async fn record_selection_for_profile(
+    expected_uid: Option<String>,
+    group_name: &str,
+    node: &str,
+) -> Result<()> {
     let group_name = String::from(group_name);
     let node = String::from(node);
     persist_selected_update(true, move |mut profiles| async move {
-        let Some(current) = profiles.current.clone() else {
+        if expected_uid
+            .as_ref()
+            .is_some_and(|uid| profiles.current.as_ref() != Some(uid))
+        {
+            bail!("Active subscription changed before saving node selection")
+        }
+        let Some(current) = expected_uid.or_else(|| profiles.current.clone()) else {
             return Ok((profiles, false));
         };
         let Some(item) = profiles

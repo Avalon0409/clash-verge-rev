@@ -1658,6 +1658,67 @@ export interface TranslationResources {
       }
     }
     tests: {
+      audit: {
+        actions: string
+        aiConditions: string
+        alive: string
+        all: string
+        attributes: string
+        audit: string
+        blocked: string
+        capabilities: string
+        challenge: string
+        close: string
+        consistent: string
+        country: string
+        current: string
+        drift: string
+        duplicate: string
+        entry: string
+        entryCN: string
+        entryDatabase: string
+        entryMultiple: string
+        entryOverseas: string
+        entryUnknown: string
+        exit: string
+        gemini: string
+        group: string
+        high: string
+        hosting: string
+        invalidProfile: string
+        latency: string
+        link: string
+        linkConditions: string
+        local: string
+        missingDependency: string
+        missingProvider: string
+        node: string
+        noSelector: string
+        notSaved: string
+        observations: string
+        partial: string
+        providerOptions: string
+        proxy: string
+        refresh: string
+        regionDenied: string
+        restricted: string
+        retryNode: string
+        routes: string
+        score: string
+        search: string
+        sort: string
+        stale: string
+        start: string
+        stop: string
+        subscriptions: string
+        switch: string
+        switched: string
+        switching: string
+        switchProfile: string
+        unmarked: string
+        unmeasured: string
+        unreachable: string
+      }
       components: {
         item: {
           actions: {

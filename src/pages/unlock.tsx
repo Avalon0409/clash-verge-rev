@@ -14,6 +14,8 @@ import {
   CircularProgress,
   Divider,
   Grid,
+  Tab,
+  Tabs,
   Tooltip,
   Typography,
   alpha,
@@ -25,6 +27,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { BaseEmpty, BasePage } from '@/components/base'
+import NodeAuditPanel from '@/components/test/node-audit-panel'
 import {
   checkMediaUnlock,
   checkMediaUnlockItem,
@@ -228,38 +231,95 @@ const UnlockPage = () => {
     return theme.palette.divider
   }
 
+  const [tab, setTab] = useState(0)
+  const [auditOpened, setAuditOpened] = useState(false)
   const isDark = theme.palette.mode === 'dark'
 
   return (
     <BasePage
       title={t('tests.unlock.page.title')}
       header={
-        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-          <Button
-            variant="contained"
-            size="small"
-            disabled={
-              unlockItems.length === 0 ||
-              isCheckingAll ||
-              loadingItems.length > 0
-            }
-            onClick={checkAllMedia}
-            startIcon={
-              isCheckingAll ? (
-                <CircularProgress size={16} color="inherit" />
-              ) : (
-                <RefreshRounded />
-              )
-            }
-          >
-            {isCheckingAll
-              ? t('tests.unlock.page.actions.testing')
-              : t('tests.page.actions.testAll')}
-          </Button>
-        </Box>
+        tab === 0 && (
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+            <Button
+              variant="contained"
+              size="small"
+              disabled={
+                unlockItems.length === 0 ||
+                isCheckingAll ||
+                loadingItems.length > 0
+              }
+              onClick={checkAllMedia}
+              startIcon={
+                isCheckingAll ? (
+                  <CircularProgress size={16} color="inherit" />
+                ) : (
+                  <RefreshRounded />
+                )
+              }
+            >
+              {isCheckingAll
+                ? t('tests.unlock.page.actions.testing')
+                : t('tests.page.actions.testAll')}
+            </Button>
+          </Box>
+        )
       }
     >
-      {unlockItems.length === 0 ? (
+      <Box
+        sx={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          p: '3px',
+          mb: 2,
+          borderRadius: 2.25,
+          backgroundColor: isDark
+            ? 'rgba(255, 255, 255, 0.06)'
+            : 'rgba(15, 23, 42, 0.055)',
+        }}
+      >
+        <Tabs
+          value={tab}
+          onChange={(_, v: number) => {
+            setTab(v)
+            if (v === 1) setAuditOpened(true)
+          }}
+          sx={{
+            minHeight: 32,
+            '& .MuiTabs-indicator': {
+              display: 'none',
+            },
+            '& .MuiTab-root': {
+              minHeight: 32,
+              py: 0.4,
+              px: 2,
+              borderRadius: 1.75,
+              textTransform: 'none',
+              fontSize: '0.84rem',
+              fontWeight: 500,
+              color: 'text.secondary',
+              transition: 'all 150ms cubic-bezier(0.2, 0.8, 0.2, 1)',
+              '&.Mui-selected': {
+                color: 'text.primary',
+                fontWeight: 600,
+                backgroundColor: isDark ? '#2c2f3c' : '#ffffff',
+                boxShadow: isDark
+                  ? '0 1px 3px rgba(0, 0, 0, 0.35)'
+                  : '0 1px 2px rgba(15, 23, 42, 0.08)',
+              },
+            },
+          }}
+        >
+          <Tab label={t('tests.audit.current')} />
+          <Tab label={t('tests.audit.audit')} />
+        </Tabs>
+      </Box>
+      {auditOpened && (
+        <Box hidden={tab !== 1}>
+          <NodeAuditPanel />
+        </Box>
+      )}
+      {tab === 1 ? null : unlockItems.length === 0 ? (
         <Box
           sx={{
             display: 'flex',
