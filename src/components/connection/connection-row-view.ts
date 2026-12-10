@@ -69,6 +69,12 @@ export const getConnectionProcess = (connection: IConnectionsItem) => {
 
 export const getConnectionRule = (connection: IConnectionsItem) => {
   const { rulePayload } = connection
+  if (
+    connection.rule === 'ApplicationProcess' &&
+    /^[A-Za-z0-9+/_=-]{32,}$/.test(rulePayload)
+  ) {
+    return 'ApplicationProcess(应用代理)'
+  }
   return rulePayload ? `${connection.rule}(${rulePayload})` : connection.rule
 }
 

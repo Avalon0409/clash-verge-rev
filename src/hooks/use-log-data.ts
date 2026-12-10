@@ -9,7 +9,16 @@ import { useMihomoWsSubscription } from './use-mihomo-ws-subscription'
 
 const MAX_LOG_NUM = 1000
 const FLUSH_DELAY_MS = 50
+const APP_PROCESS_RULE_RE = /ApplicationProcess\([A-Za-z0-9+/_=-]{32,}\)/g
 type LogType = ILogItem['type']
+
+const compactLogItem = (item: ILogItem): ILogItem => {
+  const payload = item.payload.replace(
+    APP_PROCESS_RULE_RE,
+    'ApplicationProcess(应用代理)',
+  )
+  return payload === item.payload ? item : { ...item, payload }
+}
 
 const DEFAULT_LOG_TYPES: LogType[] = ['debug', 'info', 'warning', 'error']
 const LOG_LEVEL_FILTERS: Record<LogLevel, LogType[]> = {
@@ -101,7 +110,7 @@ export const useLogData = () => {
               flushTimeStr = dayjs().format('MM-DD HH:mm:ss')
             }
             parsed.time = flushTimeStr
-            buffer.push(parsed)
+            buffer.push(compactLogItem(parsed))
             if (buffer.length > MAX_LOG_NUM) {
               buffer.splice(0, buffer.length - MAX_LOG_NUM)
             }
@@ -121,7 +130,9 @@ export const useLogData = () => {
           if (isMounted()) {
             next(null, (current) => {
               if (!current || current.length === 0) {
-                return clampLogs(filterLogsByLevel(logs, allowedTypes))
+                return clampLogs(
+                  filterLogsByLevel(logs, allowedTypes).map(compactLogItem),
+                )
               }
               return current
             })

@@ -7,6 +7,8 @@ import { closeConnection } from 'tauri-plugin-mihomo-api'
 
 import parseTraffic from '@/utils/parse-traffic'
 
+import { getConnectionRule } from './connection-row-view'
+
 export interface ConnectionDetailRef {
   open: (detail: IConnectionsItem, closed: boolean) => void
   close: () => void
@@ -69,10 +71,10 @@ interface InnerProps {
 
 const InnerConnectionDetail = ({ data, closed, onClose }: InnerProps) => {
   const { t } = useTranslation()
-  const { metadata, rulePayload } = data
+  const { metadata } = data
   const theme = useTheme()
   const chains = [...data.chains].reverse().join(' / ')
-  const rule = rulePayload ? `${data.rule}(${rulePayload})` : data.rule
+  const rule = getConnectionRule(data)
   const hostAddress =
     metadata.host || metadata.destinationIP || metadata.remoteDestination
   const host = `${hostAddress}:${metadata.destinationPort}`
