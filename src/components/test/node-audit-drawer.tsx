@@ -18,7 +18,11 @@ import { useTranslation } from 'react-i18next'
 
 import { auditScore, type AuditReport } from '@/services/cmds'
 
-import { flag } from './node-audit-display'
+import {
+  flag,
+  geminiApiDisplay,
+  googleRedirectDisplay,
+} from './node-audit-display'
 
 const stripRegionCode = (region?: string | null) => {
   if (!region) return ''
@@ -180,32 +184,6 @@ export default function NodeAuditDrawer({
           : { label: '未知', color: muted }
     : null
 
-  const geminiRegion =
-    r?.gemini_region || stripRegionCode(r?.media[1]?.region) || ''
-  const geminiWebOnlyCn = Boolean(
-    r &&
-      r.gemini_ok === false &&
-      r.restricted &&
-      r.gemini_api_state !== 'region_denied' &&
-      r.media[1]?.status === 'Yes',
-  )
-  const geminiShortFail =
-    r?.gemini_api_state === 'region_denied'
-      ? 'API 受限'
-      : geminiWebOnlyCn
-        ? geminiRegion
-          ? `仅网页 ${geminiRegion}`
-          : '仅网页'
-        : r?.gemini_reason?.includes('地区不支持')
-          ? geminiRegion
-            ? `受限 ${geminiRegion}`
-            : '地区不支持'
-          : r?.gemini_reason?.includes('超时')
-            ? '超时'
-            : r?.gemini_reason?.includes('验证')
-              ? '需验证'
-              : r?.gemini_reason || '不可用'
-
   const services: {
     name: string
     state: 'ok' | 'bad' | 'warn' | 'unknown'
@@ -218,19 +196,10 @@ export default function NodeAuditDrawer({
           state:
             r.gemini_ok === true
               ? 'ok'
-              : geminiWebOnlyCn
-                ? 'warn'
-                : r.gemini_ok === false
-                  ? 'bad'
-                  : 'unknown',
-          tag:
-            r.gemini_ok === true
-              ? geminiRegion
-                ? `${flag(geminiRegion)} ${geminiRegion}`
-                : '可用'
-              : geminiShortFail,
-          tip:
-            r.gemini_reason || (r.gemini_ok ? '网页端 Gemini 可用' : '不可用'),
+              : r.gemini_ok === false
+                ? 'bad'
+                : 'unknown',
+          ...geminiApiDisplay(r),
         },
         {
           name: 'ChatGPT',
@@ -246,36 +215,15 @@ export default function NodeAuditDrawer({
           ),
         },
         {
-          name: 'Google',
+          name: 'Google 大陆重定向',
           state: r.restricted
             ? 'bad'
             : r.challenge
               ? 'warn'
-              : r.google_status && r.google_status < 400
+              : r.google_ipv4_state === 'ok'
                 ? 'ok'
                 : 'unknown',
-          tag: r.restricted
-            ? '定位 CN'
-            : r.challenge
-              ? '需验证'
-              : r.google_country
-                ? [flag(r.google_country), r.google_country]
-                    .filter(Boolean)
-                    .join(' ')
-                : r.google_status && r.google_status < 400
-                  ? '正常'
-                  : '—',
-          tip: r.restricted
-            ? 'Google Play 地区定位异常（CN）'
-            : `Google Play · ${
-                r.challenge
-                  ? '触发人机验证'
-                  : r.google_country
-                    ? `认定地区 ${r.google_country}`
-                    : r.google_status && r.google_status < 400
-                      ? '正常'
-                      : '未返回状态'
-              }`,
+          ...googleRedirectDisplay(r),
         },
         {
           name: 'YouTube',

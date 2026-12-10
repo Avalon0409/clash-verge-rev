@@ -1,8 +1,8 @@
 ## v2.5.16
 
-- 全订阅节点体检新增可选免费 Gemini API 地区实测（0 费用 `countTokens`）与新手创建引导，未开启 API 实测且 Google 定位为 CN 时自动降级黄灯提示并扣分。
-- Google 地区检测改用 Google Play 流式地区码；体检支持切 Tab 后台持续运行并记住子 Tab。
-- 修复欧洲等地区 YouTube GDPR 同意页误报、TikTok 内部分区码误拼国旗、GCP/CF 入口识别与 AI/媒体受限中文原因展示。
+- 全订阅节点体检新增可选免费 Gemini API 地区实测（0 费用 `countTokens`）与新手创建引导，默认按 IPv4 目标对齐 App Proxy 真实出站方式，并在地区受限时自动补测域名路径作对照。
+- Google 检测改用无 Cookie、禁跳转的 `www.google.com` 首跳 `pref=hkredirect`（IPv4 优先 + 域名对照），与 Gemini API 独立展示；体检支持切 Tab 后台持续运行并记住子 Tab。
+- 修复欧洲等地区 YouTube GDPR 同意页误报、欧盟节点 Gemini 网页误杀、TikTok 内部分区码误拼国旗、GCP/CF 入口识别与 AI/媒体受限中文原因展示。
 
 ## v2.5.15
 

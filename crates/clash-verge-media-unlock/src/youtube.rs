@@ -6,7 +6,8 @@ use super::UnlockItem;
 
 pub(crate) const YOUTUBE_PREMIUM_NAME: &str = "YouTube Premium";
 
-const YOUTUBE_GDPR_COOKIE: &str = "SOCS=CAISNQgDEitib3FfaWRlbnRpdHlmcm9udGVuZHVpc2VydmVyXzIwMjMwODI5LjA3X3AxGgJlbiADGgYIgJnPpwY; CONSENT=YES+cb";
+const YOUTUBE_GDPR_COOKIE: &str =
+    "SOCS=CAISNQgDEitib3FfaWRlbnRpdHlmcm9udGVuZHVpc2VydmVyXzIwMjMwODI5LjA3X3AxGgJlbiADGgYIgJnPpwY; CONSENT=YES+cb";
 
 pub(super) async fn check_youtube_premium(client: &Client) -> UnlockItem {
     let Ok(response) = client

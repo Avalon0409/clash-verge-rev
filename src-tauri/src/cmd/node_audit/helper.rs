@@ -174,7 +174,7 @@ async fn launch_from(
             };
             name = next;
         }
-        listeners.push(json!({"name":format!("audit-{}",listeners.len()),"listen":"127.0.0.1","type":"http","users":[{"username":"audit","password":password}],"proxy":node.node_name,"port":0}));
+        listeners.push(json!({"name":format!("audit-{}",listeners.len()),"listen":"127.0.0.1","type":"mixed","udp":false,"users":[{"username":"audit","password":password}],"proxy":node.node_name,"port":0}));
     }
     let delay = DelayTest {
         port: 0,
@@ -332,7 +332,9 @@ fn controller_port(line: &str) -> Option<u16> {
 }
 
 fn listener_address(line: &str) -> Option<(usize, u16)> {
-    let (_, rest) = line.split_once("HTTP[audit-")?;
+    let (_, rest) = line
+        .split_once("Mixed(http+socks)[audit-")
+        .or_else(|| line.split_once("Mixed[audit-"))?;
     let (slot, rest) = rest.split_once("] proxy listening at: 127.0.0.1:")?;
     let port = rest.trim_end_matches('"').parse().ok()?;
     (port != 0).then_some((slot.parse().ok()?, port))

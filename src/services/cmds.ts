@@ -629,6 +629,18 @@ export interface AuditNode {
   node_name: string
   snapshot_revision: string
 }
+type GoogleRedirectState =
+  | 'hkredirect'
+  | 'ok'
+  | 'challenge'
+  | 'unknown'
+  | 'error'
+type GeminiApiState =
+  | 'ok'
+  | 'region_denied'
+  | 'invalid_key'
+  | 'rate_limited'
+  | 'error'
 export interface AuditReport {
   entry_countries?: string[]
   entry_db_available?: boolean
@@ -653,14 +665,16 @@ export interface AuditReport {
   cf_source: string
   cf_ip: string | null
   challenge: boolean | null
-  google_country: string | null
+  google_ipv4_state: GoogleRedirectState
+  google_domain_state: GoogleRedirectState | null
+  google_reason: string
   restricted: boolean
   drift: boolean
   consistent: number | null
   ping_reset: boolean
   gemini_ok: boolean | null
   gemini_region?: string | null
-  gemini_reason?: string | null
+  gemini_web_reason: string | null
   gpt_ok: boolean | null
   claude_ok: boolean | null
   nf: number | null
@@ -688,13 +702,8 @@ export interface AuditReport {
   claude_ip: string | null
   google_status: number | null
   google_api: number | null
-  gemini_api_state?:
-    | 'ok'
-    | 'region_denied'
-    | 'invalid_key'
-    | 'rate_limited'
-    | 'error'
-    | null
+  gemini_api_state: GeminiApiState | null
+  gemini_api_domain_state: GeminiApiState | null
   gpt_status: number | null
   claude_status: number | null
   ping_status: number | null

@@ -64,7 +64,12 @@ import {
 import { showNotice } from '@/services/notice-service'
 import { openExternalUrl } from '@/utils/open-external-url'
 
-import { displayName, flag } from './node-audit-display'
+import {
+  displayName,
+  flag,
+  geminiApiDisplay,
+  googleRedirectDisplay,
+} from './node-audit-display'
 import NodeAuditDrawer from './node-audit-drawer'
 
 const storage = 'node-audit-results-v1'
@@ -285,7 +290,7 @@ export default function NodeAuditPanel() {
   const report = (node: AuditNode) => {
     const v = reports[key(node)]
     return v?.node.snapshot_revision === node.snapshot_revision &&
-      v.report.score_version === 10
+      v.report.score_version === 11
       ? v.report
       : undefined
   }
@@ -538,8 +543,8 @@ export default function NodeAuditPanel() {
             </Button>
           }
         >
-          当前配置的 Gemini API Key 无效或已过期，API
-          地区实测未生效（已回退为网页端检测）。
+          当前配置的 Gemini API Key 无效或已过期，API 地区未确认。更新 Key
+          后可重新检测。
         </Alert>
       )}
 
@@ -638,7 +643,7 @@ export default function NodeAuditPanel() {
                 title={
                   hasGeminiKey
                     ? '已开启 Gemini API 地区实测（0 费用 countTokens），点击修改或清除'
-                    : '配置免费 Gemini API Key，实测反重力 / Google AI API 真实地区权限'
+                    : '配置 Gemini API Key，实测 IPv4 countTokens 调用'
                 }
               >
                 <Button
@@ -1030,6 +1035,7 @@ export default function NodeAuditPanel() {
                           borderRadius: 1.5,
                           fontSize: '0.8rem',
                           fontWeight: 700,
+                          whiteSpace: 'nowrap',
                           fontVariantNumeric: 'tabular-nums',
                           color: scoreFg,
                           backgroundColor: scoreBg,
@@ -1189,10 +1195,10 @@ export default function NodeAuditPanel() {
                             )}
                           {r?.restricted &&
                             renderSoftTag(
-                              '定位CN',
+                              googleRedirectDisplay(r).tag,
                               red,
                               redBg,
-                              'Google 地理库将该 IP 识别为 CN，相关服务受限',
+                              googleRedirectDisplay(r).tip,
                             )}
                         </Box>
                       )}
@@ -1211,15 +1217,15 @@ export default function NodeAuditPanel() {
                           }}
                         >
                           {renderAiDot(
-                            'Gemini',
-                            r.gemini_ok === false &&
-                              r.restricted &&
-                              r.gemini_api_state !== 'region_denied' &&
-                              r.media[1]?.status === 'Yes'
-                              ? 'warn'
-                              : r.gemini_ok,
-                            r.gemini_reason ||
-                              (r.gemini_ok ? '网页端可用' : '不可用'),
+                            r.gemini_api_state === 'ok'
+                              ? 'Gemini'
+                              : r.gemini_api_state === 'region_denied'
+                                ? 'Gemini 受限'
+                                : r.gemini_api_state === 'invalid_key'
+                                  ? 'Gemini Key无效'
+                                  : 'Gemini 未测',
+                            r.gemini_ok,
+                            geminiApiDisplay(r).tip,
                           )}
                           {renderAiDot(
                             'GPT',
@@ -1390,10 +1396,8 @@ export default function NodeAuditPanel() {
               variant="body2"
               sx={{ color: 'text.secondary', lineHeight: 1.6 }}
             >
-              部分机场节点仅解锁网页版 Gemini，但调用 Google AI API /
-              反重力（Antigravity）仍会报「地区不支持」。填入一个免费层级 Key
-              后，体检将通过 0 费用的 <code>countTokens</code>{' '}
-              接口实测每个节点的真实 API 地区权限。
+              填入 Key 后，通过 IPv4 目标调用 <code>countTokens</code>。若 API
+              明确拒绝该地区，再通过域名请求一次作对照。
             </Typography>
 
             <Box

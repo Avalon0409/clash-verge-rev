@@ -44,6 +44,7 @@ const STATUS_LABEL_KEYS: Record<string, string> = {
   Yes: 'tests.statuses.test.yes',
   No: 'tests.statuses.test.no',
   Failed: 'tests.statuses.test.failed',
+  Unknown: 'tests.audit.entryUnknown',
   Completed: 'tests.statuses.test.completed',
   'Disallowed ISP': 'tests.statuses.test.disallowedIsp',
   'Originals Only': 'tests.statuses.test.originalsOnly',

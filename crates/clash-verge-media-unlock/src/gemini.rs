@@ -68,6 +68,10 @@ pub async fn gemini_web(client: &Client) -> GeminiWeb {
         };
     };
 
+    parse_page(&body, &final_url, status)
+}
+
+fn parse_page(body: &str, final_url: &str, status: u16) -> GeminiWeb {
     let code3 = body
         .split_once(REGION_MARKER)
         .and_then(|(_, rest)| rest.get(..3))
@@ -78,9 +82,7 @@ pub async fn gemini_web(client: &Client) -> GeminiWeb {
     let explicitly_unsupported = final_url.contains("/faq")
         || lower.contains("not available in your country")
         || lower.contains("currently isn't supported in your country")
-        || lower.contains("isn't supported in your country")
-        || body.contains("45631641\\\":false")
-        || body.contains("45631641\":false");
+        || lower.contains("isn't supported in your country");
 
     if explicitly_unsupported || code3.is_some_and(|code| BLOCKED_CODES.contains(&code)) {
         let reason = match region.as_deref() {
@@ -91,15 +93,6 @@ pub async fn gemini_web(client: &Client) -> GeminiWeb {
             supported: Some(false),
             region,
             reason,
-            http_status: Some(status),
-        };
-    }
-
-    if let Some(code) = code3 {
-        return GeminiWeb {
-            supported: Some(true),
-            region: region.clone(),
-            reason: format!("网页端可用 ({})", region.as_deref().unwrap_or(code)),
             http_status: Some(status),
         };
     }
@@ -119,24 +112,44 @@ pub async fn gemini_web(client: &Client) -> GeminiWeb {
         reason: if status >= 400 {
             format!("HTTP {status}")
         } else {
-            "页面未返回地区标识".into()
+            "网页可用性未确认".into()
         },
         http_status: Some(status),
     }
 }
 
 pub(super) async fn check_gemini(client: &Client) -> UnlockItem {
-    let obs = gemini_web(client).await;
-    let status = match obs.supported {
-        Some(true) => "Yes",
-        Some(false) if obs.reason.contains("地区不支持") => "Unsupported Country/Region",
-        Some(false) if obs.reason.contains("连接") || obs.reason.contains("超时") => "Failed (Network Connection)",
-        Some(false) => "No",
-        None => "Failed",
-    };
-    UnlockItem::checked(
-        GEMINI_NAME,
-        status,
-        obs.region.map(|code| UnlockItem::region_label(&code)),
-    )
+    gemini_web(client).await.unlock_item()
+}
+
+impl GeminiWeb {
+    pub fn unlock_item(&self) -> UnlockItem {
+        let status = match self.supported {
+            Some(true) => "Yes",
+            Some(false) if self.reason.contains("地区不支持") => "Unsupported Country/Region",
+            Some(false) if self.reason.contains("连接") || self.reason.contains("超时") => {
+                "Failed (Network Connection)"
+            }
+            Some(false) => "No",
+            None => "Unknown",
+        };
+        UnlockItem::checked(
+            GEMINI_NAME,
+            status,
+            self.region.as_deref().map(UnlockItem::region_label),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn german_region_with_false_flag_is_unconfirmed() {
+        let page = parse_page(r#",2,1,200,"DEU","45631641":false"#, "https://gemini.google.com/", 200);
+        assert_eq!(page.region.as_deref(), Some("DE"));
+        assert_eq!(page.supported, None);
+        assert_eq!(page.unlock_item().status, "Unknown");
+    }
 }
