@@ -1,8 +1,12 @@
 import {
+  KeyRounded,
+  OpenInNewRounded,
   PlayArrowRounded,
   RefreshRounded,
   SearchRounded,
   StopRounded,
+  VisibilityOffRounded,
+  VisibilityRounded,
   WifiTetheringRounded,
 } from '@mui/icons-material'
 import {
@@ -32,7 +36,13 @@ import {
   useTheme,
 } from '@mui/material'
 import { Channel } from '@tauri-apps/api/core'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { useProfiles } from '@/hooks/use-profiles'
@@ -41,8 +51,10 @@ import {
   auditScore,
   cancelNodeAudit,
   checkLocalLeak,
+  getAuditGeminiKeyStatus,
   listAuditNodes,
   selectAuditNode,
+  setAuditGeminiKey,
   startNodeAudit,
   type AuditEvent,
   type AuditNode,
@@ -50,6 +62,7 @@ import {
   type AuditReport,
 } from '@/services/cmds'
 import { showNotice } from '@/services/notice-service'
+import { openExternalUrl } from '@/utils/open-external-url'
 
 import { displayName, flag } from './node-audit-display'
 import NodeAuditDrawer from './node-audit-drawer'
@@ -64,6 +77,109 @@ function read(): Stored {
     return JSON.parse(localStorage.getItem(storage) ?? '{}') ?? {}
   } catch {
     return {}
+  }
+}
+
+interface AuditStoreState {
+  selected: string[] | null
+  reports: Stored
+  busy: boolean
+  progress: [number, number]
+  error: string
+}
+
+let activeRunId: number | undefined
+let cancelPending = false
+let auditState: AuditStoreState = {
+  selected: null,
+  reports: read(),
+  busy: false,
+  progress: [0, 0],
+  error: '',
+}
+const auditListeners = new Set<() => void>()
+
+function updateAuditState(patch: Partial<AuditStoreState>) {
+  auditState = { ...auditState, ...patch }
+  auditListeners.forEach((fn) => fn())
+}
+
+function subscribeAudit(listener: () => void) {
+  auditListeners.add(listener)
+  return () => {
+    auditListeners.delete(listener)
+  }
+}
+
+const getAuditSnapshot = () => auditState
+
+async function startBackgroundAudit(nodes: AuditNode[]) {
+  if (auditState.busy || !nodes.length) return
+  cancelPending = false
+  activeRunId = undefined
+  updateAuditState({ busy: true, error: '', progress: [0, nodes.length] })
+  const channel = new Channel<AuditEvent>()
+  let ended = false
+  channel.onmessage = (e) => {
+    if (e.kind === 'Started') {
+      activeRunId = e.run_id
+      if (cancelPending) {
+        cancelPending = false
+        void cancelNodeAudit(e.run_id).catch((err) =>
+          updateAuditState({ error: message(err) }),
+        )
+      }
+    }
+    if (e.kind === 'NodeFinished') {
+      const next = {
+        ...auditState.reports,
+        [key(e.node)]: { node: e.node, report: e.report },
+      }
+      let storageError = auditState.error
+      try {
+        localStorage.setItem(storage, JSON.stringify(next))
+      } catch (err) {
+        storageError = message(err)
+      }
+      const [done, total] = auditState.progress
+      updateAuditState({
+        reports: next,
+        progress: [done + 1, total],
+        error: storageError,
+      })
+    }
+    if (e.kind === 'Finished') {
+      ended = true
+      activeRunId = undefined
+      cancelPending = false
+      updateAuditState({
+        busy: false,
+        error: e.error ? e.error : auditState.error,
+      })
+    }
+  }
+  try {
+    const id = await startNodeAudit(nodes, channel)
+    if (cancelPending) {
+      cancelPending = false
+      await cancelNodeAudit(id)
+    } else if (!ended) {
+      activeRunId = id
+    }
+  } catch (e) {
+    activeRunId = undefined
+    cancelPending = false
+    updateAuditState({ error: message(e), busy: false })
+  }
+}
+
+function stopBackgroundAudit() {
+  if (activeRunId !== undefined) {
+    void cancelNodeAudit(activeRunId).catch((e) =>
+      updateAuditState({ error: message(e) }),
+    )
+  } else if (auditState.busy) {
+    cancelPending = true
   }
 }
 
@@ -93,52 +209,83 @@ export default function NodeAuditPanel() {
   const red = isDark ? '#f87171' : '#dc2626'
   const redBg = isDark ? 'rgba(248, 113, 113, 0.14)' : '#fef2f2'
 
+  const { selected, reports, busy, progress, error } = useSyncExternalStore(
+    subscribeAudit,
+    getAuditSnapshot,
+  )
+  const setSelected = useCallback(
+    (next: string[] | null | ((prev: string[] | null) => string[] | null)) => {
+      updateAuditState({
+        selected: typeof next === 'function' ? next(auditState.selected) : next,
+      })
+    },
+    [],
+  )
+  const setError = useCallback((msg: string) => {
+    updateAuditState({ error: msg })
+  }, [])
+
   const [current, setCurrent] = useState<string | null>(null)
   const [catalog, setCatalog] = useState<AuditProfile[]>([])
-  const [selected, setSelected] = useState<string[] | null>(null)
-  const [reports, setReports] = useState<Stored>(read)
-  const reportsRef = useRef(reports)
   const [query, setQuery] = useState(''),
     [country, setCountry] = useState('')
   const [filters, setFilters] = useState<string[]>([]),
     [sort, setSort] = useState('score')
   const [drawer, setDrawer] = useState<AuditNode>(),
     [switchNode, setSwitchNode] = useState<AuditNode>()
-  const [groups, setGroups] = useState<string[]>(),
-    [error, setError] = useState('')
-  const [busy, setBusy] = useState(false),
-    [switchingKey, setSwitchingKey] = useState<string>(),
-    [progress, setProgress] = useState([0, 0])
+  const [groups, setGroups] = useState<string[]>()
+  const [switchingKey, setSwitchingKey] = useState<string>()
   const [leak, setLeak] = useState<Awaited<ReturnType<typeof checkLocalLeak>>>()
-  const activeRef = useRef<number | undefined>(undefined),
-    mountedRef = useRef(true)
+  const [hasGeminiKey, setHasGeminiKey] = useState(false)
+  const [keyDialogOpen, setKeyDialogOpen] = useState(false)
+  const [keyDraft, setKeyDraft] = useState('')
+  const [showKeyText, setShowKeyText] = useState(false)
+  const [savingKey, setSavingKey] = useState(false)
   const chosen = selected ?? (current ? [current] : [])
 
   const refresh = useCallback(async () => {
     try {
-      const data = await listAuditNodes()
+      const [data, keyConfigured] = await Promise.all([
+        listAuditNodes(),
+        getAuditGeminiKeyStatus().catch(() => false),
+      ])
       setCatalog(data.profiles)
       setCurrent(data.current)
+      setHasGeminiKey(keyConfigured)
       setError('')
     } catch (e) {
       setError(message(e))
     }
-  }, [])
+  }, [setError])
+
+  const handleSaveGeminiKey = async (nextKey: string | null) => {
+    setSavingKey(true)
+    try {
+      const configured = await setAuditGeminiKey(nextKey)
+      setHasGeminiKey(configured)
+      setKeyDraft('')
+      setShowKeyText(false)
+      setKeyDialogOpen(false)
+      showNotice.success(
+        configured
+          ? '已保存 Gemini API Key，重新检测节点即可实测 API 地区权限'
+          : '已清除 Gemini API Key',
+      )
+    } catch (e) {
+      showNotice.error(message(e))
+    } finally {
+      setSavingKey(false)
+    }
+  }
 
   useEffect(() => {
-    mountedRef.current = true
     void refresh()
-    return () => {
-      mountedRef.current = false
-      if (activeRef.current !== undefined)
-        void cancelNodeAudit(activeRef.current).catch(() => {})
-    }
   }, [refresh])
 
   const report = (node: AuditNode) => {
     const v = reports[key(node)]
     return v?.node.snapshot_revision === node.snapshot_revision &&
-      v.report.score_version === 7
+      v.report.score_version === 10
       ? v.report
       : undefined
   }
@@ -172,51 +319,13 @@ export default function NodeAuditPanel() {
     )
 
   const measuredCount = rows.filter((n) => Boolean(report(n))).length
+  const hasInvalidGeminiKey = rows.some(
+    (n) => report(n)?.gemini_api_state === 'invalid_key',
+  )
   const label = (n: AuditNode) =>
     catalog.find((p) => p.uid === n.profile_uid)?.name ?? n.profile_uid
 
-  async function start(nodes: AuditNode[]) {
-    if (busy || !nodes.length) return
-    setBusy(true)
-    setError('')
-    setProgress([0, nodes.length])
-    const channel = new Channel<AuditEvent>()
-    let ended = false
-    channel.onmessage = (e) => {
-      if (!mountedRef.current) return
-      if (e.kind === 'Started') {
-        activeRef.current = e.run_id
-      }
-      if (e.kind === 'NodeFinished') {
-        const next = {
-          ...reportsRef.current,
-          [key(e.node)]: { node: e.node, report: e.report },
-        }
-        reportsRef.current = next
-        setReports(next)
-        try {
-          localStorage.setItem(storage, JSON.stringify(next))
-        } catch (err) {
-          setError(message(err))
-        }
-        setProgress(([i, total]) => [i + 1, total])
-      }
-      if (e.kind === 'Finished') {
-        ended = true
-        activeRef.current = undefined
-        setBusy(false)
-        if (e.error) setError(e.error)
-      }
-    }
-    try {
-      const id = await startNodeAudit(nodes, channel)
-      if (!mountedRef.current) await cancelNodeAudit(id)
-      else if (!ended) activeRef.current = id
-    } catch (e) {
-      setError(message(e))
-      setBusy(false)
-    }
-  }
+  const start = startBackgroundAudit
 
   async function select(n: AuditNode, group?: string, switchProfile = false) {
     if (switchLockRef.current) return
@@ -291,11 +400,17 @@ export default function NodeAuditPanel() {
 
   const renderAiDot = (
     name: string,
-    ok: boolean | null | undefined,
+    ok: boolean | 'warn' | null | undefined,
     tip: string,
   ) => {
     const dot =
-      ok === true ? green : ok === false ? red : theme.palette.text.disabled
+      ok === true
+        ? green
+        : ok === 'warn'
+          ? amber
+          : ok === false
+            ? red
+            : theme.palette.text.disabled
     return (
       <Tooltip key={name} title={tip} arrow>
         <Box
@@ -309,9 +424,11 @@ export default function NodeAuditPanel() {
             color:
               ok === true
                 ? 'text.primary'
-                : ok === false
-                  ? red
-                  : 'text.disabled',
+                : ok === 'warn'
+                  ? amber
+                  : ok === false
+                    ? red
+                    : 'text.disabled',
           }}
         >
           <Box
@@ -407,6 +524,24 @@ export default function NodeAuditPanel() {
           {error}
         </Alert>
       )}
+      {hasInvalidGeminiKey && (
+        <Alert
+          severity="warning"
+          sx={{ borderRadius: 2.5 }}
+          action={
+            <Button
+              size="small"
+              color="inherit"
+              onClick={() => setKeyDialogOpen(true)}
+            >
+              重新配置
+            </Button>
+          }
+        >
+          当前配置的 Gemini API Key 无效或已过期，API
+          地区实测未生效（已回退为网页端检测）。
+        </Alert>
+      )}
 
       {/* Borderless Soft Control Surface */}
       <Box
@@ -499,6 +634,54 @@ export default function NodeAuditPanel() {
                 </span>
               </Tooltip>
 
+              <Tooltip
+                title={
+                  hasGeminiKey
+                    ? '已开启 Gemini API 地区实测（0 费用 countTokens），点击修改或清除'
+                    : '配置免费 Gemini API Key，实测反重力 / Google AI API 真实地区权限'
+                }
+              >
+                <Button
+                  size="small"
+                  startIcon={
+                    hasGeminiKey ? (
+                      <Box
+                        component="span"
+                        sx={{
+                          width: 7,
+                          height: 7,
+                          borderRadius: '50%',
+                          backgroundColor: green,
+                          display: 'inline-block',
+                        }}
+                      />
+                    ) : (
+                      <KeyRounded sx={{ fontSize: 16 }} />
+                    )
+                  }
+                  onClick={() => {
+                    setKeyDraft('')
+                    setShowKeyText(false)
+                    setKeyDialogOpen(true)
+                  }}
+                  sx={{
+                    height: 34,
+                    px: 1.4,
+                    borderRadius: 2,
+                    backgroundColor: hasGeminiKey ? greenBg : fieldBg,
+                    color: hasGeminiKey ? green : 'text.secondary',
+                    fontSize: '0.78rem',
+                    fontWeight: hasGeminiKey ? 600 : 500,
+                    textTransform: 'none',
+                    '&:hover': {
+                      backgroundColor: hasGeminiKey ? greenBg : fieldHoverBg,
+                    },
+                  }}
+                >
+                  {hasGeminiKey ? 'API 实测已开启' : 'API 实测'}
+                </Button>
+              </Tooltip>
+
               <Tooltip title={t('tests.audit.local')}>
                 <Button
                   size="small"
@@ -544,12 +727,7 @@ export default function NodeAuditPanel() {
                   size="small"
                   disableElevation
                   startIcon={<StopRounded sx={{ fontSize: 16 }} />}
-                  onClick={() => {
-                    if (activeRef.current)
-                      void cancelNodeAudit(activeRef.current).catch((e) =>
-                        setError(message(e)),
-                      )
-                  }}
+                  onClick={stopBackgroundAudit}
                   sx={{
                     height: 34,
                     px: 1.75,
@@ -971,7 +1149,9 @@ export default function NodeAuditPanel() {
                             }}
                           >
                             {r?.country
-                              ? `${flag(r.country)} ${r.country}`
+                              ? [flag(r.country), r.country]
+                                  .filter(Boolean)
+                                  .join(' ')
                               : '—'}
                           </Typography>
                           {ipShort &&
@@ -1032,19 +1212,58 @@ export default function NodeAuditPanel() {
                         >
                           {renderAiDot(
                             'Gemini',
-                            r.gemini_ok,
+                            r.gemini_ok === false &&
+                              r.restricted &&
+                              r.gemini_api_state !== 'region_denied' &&
+                              r.media[1]?.status === 'Yes'
+                              ? 'warn'
+                              : r.gemini_ok,
                             r.gemini_reason ||
                               (r.gemini_ok ? '网页端可用' : '不可用'),
                           )}
                           {renderAiDot(
                             'GPT',
                             r.gpt_ok,
-                            `ChatGPT · 出口 ${r.gpt ?? '—'}`,
+                            r.gpt_ok
+                              ? `ChatGPT 可用${r.gpt ? ` · 出口 ${r.gpt}` : ''}`
+                              : r.gpt_status === 403 ||
+                                  (r.gpt &&
+                                    [
+                                      'CN',
+                                      'HK',
+                                      'MO',
+                                      'RU',
+                                      'BY',
+                                      'KP',
+                                      'IR',
+                                      'SY',
+                                    ].includes(r.gpt))
+                                ? `ChatGPT 地区不支持${r.gpt ? ` (${r.gpt})` : ''}`
+                                : r.gpt_status == null && !r.gpt
+                                  ? 'ChatGPT 请求超时或连接失败'
+                                  : `ChatGPT 异常${r.gpt_status ? ` (HTTP ${r.gpt_status})` : ''}`,
                           )}
                           {renderAiDot(
                             'Claude',
                             r.claude_ok,
-                            `Claude · 出口 ${r.claude ?? '—'}`,
+                            r.claude_ok
+                              ? `Claude 可用${r.claude ? ` · 出口 ${r.claude}` : ''}`
+                              : r.claude_status === 403 ||
+                                  (r.claude &&
+                                    [
+                                      'CN',
+                                      'HK',
+                                      'MO',
+                                      'RU',
+                                      'BY',
+                                      'KP',
+                                      'IR',
+                                      'SY',
+                                    ].includes(r.claude))
+                                ? `Claude 地区不支持${r.claude ? ` (${r.claude})` : ''}`
+                                : r.claude_status == null && !r.claude
+                                  ? 'Claude 请求超时或连接失败'
+                                  : `Claude 异常${r.claude_status ? ` (HTTP ${r.claude_status})` : ''}`,
                           )}
                         </Box>
                       ) : (
@@ -1142,6 +1361,222 @@ export default function NodeAuditPanel() {
           select={() => requestSwitch(drawer)}
         />
       )}
+
+      <Dialog
+        open={keyDialogOpen}
+        onClose={() => {
+          if (!savingKey) setKeyDialogOpen(false)
+        }}
+        aria-labelledby="audit-gemini-key-title"
+        slotProps={{
+          paper: {
+            sx: {
+              borderRadius: 3,
+              width: 'min(480px, 92vw)',
+              p: 0.5,
+            },
+          },
+        }}
+      >
+        <DialogTitle
+          id="audit-gemini-key-title"
+          sx={{ fontWeight: 700, fontSize: '1rem', pb: 1 }}
+        >
+          Gemini API 地区实测（可选）
+        </DialogTitle>
+        <DialogContent>
+          <Stack spacing={1.75}>
+            <Typography
+              variant="body2"
+              sx={{ color: 'text.secondary', lineHeight: 1.6 }}
+            >
+              部分机场节点仅解锁网页版 Gemini，但调用 Google AI API /
+              反重力（Antigravity）仍会报「地区不支持」。填入一个免费层级 Key
+              后，体检将通过 0 费用的 <code>countTokens</code>{' '}
+              接口实测每个节点的真实 API 地区权限。
+            </Typography>
+
+            <Box
+              sx={{
+                p: 1.75,
+                borderRadius: 2.5,
+                backgroundColor: fieldBg,
+              }}
+            >
+              <Typography
+                variant="caption"
+                sx={{
+                  fontWeight: 700,
+                  color: 'text.primary',
+                  display: 'block',
+                  mb: 0.85,
+                  fontSize: '0.78rem',
+                }}
+              >
+                如何免费获取不扣费的 API Key（3 步）
+              </Typography>
+              <Stack
+                spacing={0.6}
+                sx={{
+                  color: 'text.secondary',
+                  fontSize: '0.78rem',
+                  lineHeight: 1.55,
+                }}
+              >
+                <Typography variant="caption" sx={{ fontSize: '0.78rem' }}>
+                  1. 使用海外节点点击下方按钮打开{' '}
+                  <strong>Google AI Studio</strong>
+                </Typography>
+                <Typography variant="caption" sx={{ fontSize: '0.78rem' }}>
+                  2. 点击 <strong>「创建 API 密钥」→「在新项目中创建」</strong>
+                  ，<strong>不要绑定任何信用卡/结算信息</strong>，确认结算层级为{' '}
+                  <strong>「免费层级」</strong>（无卡物理不扣费）
+                </Typography>
+                <Typography variant="caption" sx={{ fontSize: '0.78rem' }}>
+                  3. 复制生成的密钥粘贴到下方保存即可；更稳妥可在 Google Cloud
+                  中将其 API 权限限制为仅允许{' '}
+                  <code>Generative Language API</code>
+                </Typography>
+              </Stack>
+              <Button
+                size="small"
+                endIcon={<OpenInNewRounded sx={{ fontSize: 14 }} />}
+                onClick={() =>
+                  void openExternalUrl(
+                    'https://aistudio.google.com/apikey',
+                  ).catch(showNotice.error)
+                }
+                sx={{
+                  mt: 1.25,
+                  px: 1.5,
+                  py: 0.5,
+                  borderRadius: 1.75,
+                  backgroundColor: cardBg,
+                  color: 'primary.main',
+                  fontSize: '0.78rem',
+                  fontWeight: 600,
+                  textTransform: 'none',
+                  '&:hover': { backgroundColor: fieldHoverBg },
+                }}
+              >
+                前往 Google AI Studio 获取免费 Key
+              </Button>
+            </Box>
+
+            <Box>
+              <Typography
+                variant="caption"
+                sx={{
+                  color: 'text.secondary',
+                  fontWeight: 600,
+                  display: 'block',
+                  mb: 0.6,
+                }}
+              >
+                {hasGeminiKey
+                  ? '当前状态：已配置（输入新 Key 可覆盖，或点击左下角清除）'
+                  : '粘贴你的免费 Gemini API Key'}
+              </Typography>
+              <Box
+                sx={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  px: 1.25,
+                  height: 38,
+                  borderRadius: 2,
+                  backgroundColor: fieldBg,
+                  '&:focus-within': {
+                    boxShadow: `0 0 0 2px ${theme.palette.primary.main}33`,
+                  },
+                }}
+              >
+                <InputBase
+                  fullWidth
+                  type={showKeyText ? 'text' : 'password'}
+                  value={keyDraft}
+                  placeholder={
+                    hasGeminiKey
+                      ? '已安全保存，如需更换请粘贴新 Key…'
+                      : 'AIza... 或 AQ...'
+                  }
+                  onChange={(e) => setKeyDraft(e.target.value)}
+                  inputProps={{
+                    autoComplete: 'off',
+                    spellCheck: false,
+                    'aria-label': 'Gemini API Key',
+                  }}
+                  sx={{ fontSize: '0.84rem', fontFamily: 'monospace' }}
+                />
+                <IconButton
+                  size="small"
+                  onClick={() => setShowKeyText((v) => !v)}
+                  aria-label={showKeyText ? '隐藏密钥' : '显示密钥'}
+                >
+                  {showKeyText ? (
+                    <VisibilityOffRounded sx={{ fontSize: 17 }} />
+                  ) : (
+                    <VisibilityRounded sx={{ fontSize: 17 }} />
+                  )}
+                </IconButton>
+              </Box>
+              <Typography
+                variant="caption"
+                sx={{
+                  color: 'text.secondary',
+                  display: 'block',
+                  mt: 0.75,
+                  fontSize: '0.72rem',
+                }}
+              >
+                密钥仅保存在本机私有文件（0600 权限），探测时仅放入{' '}
+                <code>x-goog-api-key</code> 请求头，不上传第三方、不记入日志。
+              </Typography>
+            </Box>
+          </Stack>
+        </DialogContent>
+        <DialogActions
+          sx={{
+            px: 2.5,
+            pb: 2,
+            justifyContent: 'space-between',
+          }}
+        >
+          <Box>
+            {hasGeminiKey && (
+              <Button
+                size="small"
+                color="error"
+                disabled={savingKey}
+                onClick={() => void handleSaveGeminiKey(null)}
+                sx={{ textTransform: 'none' }}
+              >
+                清除 Key
+              </Button>
+            )}
+          </Box>
+          <Stack direction="row" spacing={1}>
+            <Button
+              size="small"
+              color="inherit"
+              disabled={savingKey}
+              onClick={() => setKeyDialogOpen(false)}
+              sx={{ textTransform: 'none' }}
+            >
+              取消
+            </Button>
+            <Button
+              size="small"
+              variant="contained"
+              disableElevation
+              disabled={savingKey || !keyDraft.trim()}
+              onClick={() => void handleSaveGeminiKey(keyDraft.trim())}
+              sx={{ textTransform: 'none', borderRadius: 1.75, px: 2 }}
+            >
+              {savingKey ? '保存中…' : '保存'}
+            </Button>
+          </Stack>
+        </DialogActions>
+      </Dialog>
 
       <Dialog
         open={!!switchNode}

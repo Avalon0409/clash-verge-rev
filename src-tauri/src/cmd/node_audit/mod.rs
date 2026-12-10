@@ -117,6 +117,7 @@ async fn execute(id: u64, nodes: Vec<NodeRef>, events: &Channel<AuditEvent>) -> 
     let snapshots = catalog::snapshots(&groups.keys().cloned().collect::<Vec<_>>()).await?;
     let cache = tokio::sync::Mutex::new(probe::IpCache::default());
     let db = entry::database().await.ok();
+    let gemini_key = read_gemini_key();
     for p in snapshots {
         let nodes = &groups[&p.uid];
         ensure!(
@@ -131,6 +132,7 @@ async fn execute(id: u64, nodes: Vec<NodeRef>, events: &Channel<AuditEvent>) -> 
             let db = db.as_ref();
             let delay = &helper.delay;
             let password = helper.password.as_str();
+            let gemini_key = gemini_key.as_deref();
             let mut results = stream::iter(batch.iter().cloned().zip(helper.ports.clone()).map(|(node, port)| {
                 let cache = &cache;
                 let mut proxy = &p.proxies[&node.node_name];
@@ -147,7 +149,7 @@ async fn execute(id: u64, nodes: Vec<NodeRef>, events: &Channel<AuditEvent>) -> 
                 let server = proxy.get("server").and_then(|v| v.as_str());
                 async move {
                     let (report, entry) = tokio::join!(
-                        probe::run(port, password, cache, delay, &node.node_name),
+                        probe::run(port, password, cache, delay, &node.node_name, gemini_key),
                         entry::locate(db, dns, server)
                     );
                     (
@@ -193,6 +195,56 @@ pub(crate) fn recover_orphan() -> Result<()> {
 pub(crate) async fn shutdown() {
     let _ = stop(None).await;
 }
+fn gemini_key_path() -> Result<std::path::PathBuf> {
+    Ok(crate::utils::dirs::app_home_dir()?.join("node-audit-gemini.key"))
+}
+
+fn read_gemini_key() -> Option<String> {
+    let path = gemini_key_path().ok()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[tauri::command]
+pub async fn get_audit_gemini_key_status() -> CmdResult<bool> {
+    Ok(read_gemini_key().is_some())
+}
+
+#[tauri::command]
+pub async fn set_audit_gemini_key(key: Option<String>) -> CmdResult<bool> {
+    let path = gemini_key_path().map_err(CommandFailure::plain)?;
+    let trimmed = key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let Some(value) = trimmed else {
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(|e| CommandFailure::plain(e.to_string()))?;
+        }
+        return Ok(false);
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| CommandFailure::plain(e.to_string()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| CommandFailure::plain(e.to_string()))?;
+        f.write_all(value.as_bytes())
+            .map_err(|e| CommandFailure::plain(e.to_string()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, value.as_bytes()).map_err(|e| CommandFailure::plain(e.to_string()))?;
+    }
+    Ok(true)
+}
+
 #[tauri::command]
 pub async fn cancel_node_audit(run_id: u64) -> CmdResult<()> {
     stop(Some(run_id)).await

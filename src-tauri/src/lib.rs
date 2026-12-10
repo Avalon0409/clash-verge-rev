@@ -236,6 +236,8 @@ mod app_init {
             cmd::node_audit::cancel_node_audit,
             cmd::node_audit::select_audit_node,
             cmd::node_audit::check_local_leak,
+            cmd::node_audit::get_audit_gemini_key_status,
+            cmd::node_audit::set_audit_gemini_key,
         ]
     }
 }

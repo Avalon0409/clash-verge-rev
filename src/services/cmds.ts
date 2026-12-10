@@ -688,6 +688,13 @@ export interface AuditReport {
   claude_ip: string | null
   google_status: number | null
   google_api: number | null
+  gemini_api_state?:
+    | 'ok'
+    | 'region_denied'
+    | 'invalid_key'
+    | 'rate_limited'
+    | 'error'
+    | null
   gpt_status: number | null
   claude_status: number | null
   ping_status: number | null
@@ -729,3 +736,7 @@ export const checkLocalLeak = () =>
   invoke<{ ipv4: string | null; ipv6: string | null; dns: string }>(
     'check_local_leak',
   )
+export const getAuditGeminiKeyStatus = () =>
+  invoke<boolean>('get_audit_gemini_key_status')
+export const setAuditGeminiKey = (key?: string | null) =>
+  invoke<boolean>('set_audit_gemini_key', { key: key ?? null })

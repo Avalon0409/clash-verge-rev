@@ -37,6 +37,7 @@ import {
 import { showNotice } from '@/services/notice-service'
 
 const UNLOCK_RESULTS_STORAGE_KEY = 'clash_verge_unlock_results'
+let lastUnlockTab = 0
 
 const STATUS_LABEL_KEYS: Record<string, string> = {
   Pending: 'tests.statuses.test.pending',
@@ -231,8 +232,8 @@ const UnlockPage = () => {
     return theme.palette.divider
   }
 
-  const [tab, setTab] = useState(0)
-  const [auditOpened, setAuditOpened] = useState(false)
+  const [tab, setTab] = useState(lastUnlockTab)
+  const [auditOpened, setAuditOpened] = useState(lastUnlockTab === 1)
   const isDark = theme.palette.mode === 'dark'
 
   return (
@@ -281,6 +282,7 @@ const UnlockPage = () => {
         <Tabs
           value={tab}
           onChange={(_, v: number) => {
+            lastUnlockTab = v
             setTab(v)
             if (v === 1) setAuditOpened(true)
           }}

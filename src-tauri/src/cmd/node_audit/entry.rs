@@ -57,8 +57,19 @@ fn countries(db: &Database, addresses: impl IntoIterator<Item = IpAddr>) -> BTre
         .into_iter()
         .filter_map(|ip| {
             let record = db.lookup::<geoip2::Country>(ip).ok()?;
-            let code = record.country?.iso_code?;
-            (code.len() == 2 && code.bytes().all(|b| b.is_ascii_uppercase())).then(|| code.to_owned())
+            let code = record
+                .country
+                .as_ref()
+                .and_then(|c| c.iso_code)
+                .or_else(|| record.registered_country.as_ref().and_then(|c| c.iso_code))?;
+            if code.len() == 2 && code.bytes().all(|b| b.is_ascii_uppercase()) {
+                return Some(code.to_owned());
+            }
+            match code {
+                "GOOGLE" => Some("GCP".into()),
+                "CLOUDFLARE" => Some("CF".into()),
+                _ => None,
+            }
         })
         .collect()
 }
@@ -170,7 +181,7 @@ impl PhysicalDns {
         udp.connect(remote).await.ok()?;
         udp.send(&request).await.ok()?;
         let mut buf = [0; 4096];
-        let len = tokio::time::timeout(Duration::from_secs(2), udp.recv(&mut buf))
+        let len = tokio::time::timeout(Duration::from_secs(3), udp.recv(&mut buf))
             .await
             .ok()?
             .ok()?;
@@ -208,13 +219,15 @@ pub async fn locate(db: Option<&Database>, dns: Option<&PhysicalDns>, server: Op
         return BTreeSet::new();
     }
     if let Some(dns) = dns {
-        for &server in &dns.servers {
-            let (v4, v6) = tokio::join!(
-                dns.query(server, host, QueryType::A),
-                dns.query(server, host, QueryType::AAAA)
-            );
-            if v4.is_some() || v6.is_some() {
-                return countries(db, v4.into_iter().flatten().chain(v6.into_iter().flatten()));
+        for _ in 0..2 {
+            for &server in &dns.servers {
+                let (v4, v6) = tokio::join!(
+                    dns.query(server, host, QueryType::A),
+                    dns.query(server, host, QueryType::AAAA)
+                );
+                if v4.is_some() || v6.is_some() {
+                    return countries(db, v4.into_iter().flatten().chain(v6.into_iter().flatten()));
+                }
             }
         }
     }

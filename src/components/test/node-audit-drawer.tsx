@@ -22,8 +22,70 @@ import { flag } from './node-audit-display'
 
 const stripRegionCode = (region?: string | null) => {
   if (!region) return ''
-  const m = region.match(/[A-Z]{2}/)
-  return m ? m[0] : region.trim()
+  const ascii = region
+    .replace(/[^\x20-\x7E]/g, '')
+    .trim()
+    .toUpperCase()
+  return /^[A-Z]{2}$/.test(ascii) && ascii !== 'EU' ? ascii : ''
+}
+
+const rawRegionLabel = (region?: string | null) =>
+  region ? region.replace(/[^\x20-\x7E]/g, '').trim() : ''
+
+const aiBlockedRegions = new Set([
+  'CN',
+  'HK',
+  'MO',
+  'RU',
+  'BY',
+  'KP',
+  'IR',
+  'SY',
+])
+
+const describeAiService = (
+  serviceName: string,
+  ok: boolean | null | undefined,
+  country: string | null,
+  status: number | null,
+) => {
+  if (ok === true) {
+    return {
+      state: 'ok' as const,
+      tag: country
+        ? [flag(country), country].filter(Boolean).join(' ')
+        : '可用',
+      tip: `${serviceName} 可用${country ? ` · 出口 ${country}` : ''}${status ? ` · HTTP ${status}` : ''}`,
+    }
+  }
+  if (ok === false) {
+    const deniedByRegion =
+      status === 403 || (country ? aiBlockedRegions.has(country) : false)
+    if (deniedByRegion) {
+      return {
+        state: 'bad' as const,
+        tag: country ? `受限 ${country}` : '地区受限',
+        tip: `${serviceName} 地区不支持${country ? ` (${country})` : ''}${status ? ` · HTTP ${status}` : ''}`,
+      }
+    }
+    if (status == null && !country) {
+      return {
+        state: 'bad' as const,
+        tag: '连接失败',
+        tip: `${serviceName} 请求超时或节点无法连通`,
+      }
+    }
+    return {
+      state: 'bad' as const,
+      tag: status ? `异常 ${status}` : '不可用',
+      tip: `${serviceName} 检测异常${country ? ` · 出口 ${country}` : ''}${status ? ` · HTTP ${status}` : ''}`,
+    }
+  }
+  return {
+    state: 'unknown' as const,
+    tag: '—',
+    tip: `${serviceName} 未返回检测状态`,
+  }
 }
 
 export default function NodeAuditDrawer({
@@ -120,15 +182,29 @@ export default function NodeAuditDrawer({
 
   const geminiRegion =
     r?.gemini_region || stripRegionCode(r?.media[1]?.region) || ''
-  const geminiShortFail = r?.gemini_reason?.includes('地区不支持')
-    ? geminiRegion
-      ? `受限 ${geminiRegion}`
-      : '地区不支持'
-    : r?.gemini_reason?.includes('超时')
-      ? '超时'
-      : r?.gemini_reason?.includes('验证')
-        ? '需验证'
-        : r?.gemini_reason || '不可用'
+  const geminiWebOnlyCn = Boolean(
+    r &&
+      r.gemini_ok === false &&
+      r.restricted &&
+      r.gemini_api_state !== 'region_denied' &&
+      r.media[1]?.status === 'Yes',
+  )
+  const geminiShortFail =
+    r?.gemini_api_state === 'region_denied'
+      ? 'API 受限'
+      : geminiWebOnlyCn
+        ? geminiRegion
+          ? `仅网页 ${geminiRegion}`
+          : '仅网页'
+        : r?.gemini_reason?.includes('地区不支持')
+          ? geminiRegion
+            ? `受限 ${geminiRegion}`
+            : '地区不支持'
+          : r?.gemini_reason?.includes('超时')
+            ? '超时'
+            : r?.gemini_reason?.includes('验证')
+              ? '需验证'
+              : r?.gemini_reason || '不可用'
 
   const services: {
     name: string
@@ -142,9 +218,11 @@ export default function NodeAuditDrawer({
           state:
             r.gemini_ok === true
               ? 'ok'
-              : r.gemini_ok === false
-                ? 'bad'
-                : 'unknown',
+              : geminiWebOnlyCn
+                ? 'warn'
+                : r.gemini_ok === false
+                  ? 'bad'
+                  : 'unknown',
           tag:
             r.gemini_ok === true
               ? geminiRegion
@@ -156,35 +234,16 @@ export default function NodeAuditDrawer({
         },
         {
           name: 'ChatGPT',
-          state:
-            r.gpt_ok === true ? 'ok' : r.gpt_ok === false ? 'bad' : 'unknown',
-          tag:
-            r.gpt_ok === false
-              ? '受限'
-              : r.gpt
-                ? `${flag(r.gpt)} ${r.gpt}`
-                : r.gpt_ok
-                  ? '可用'
-                  : '—',
-          tip: `ChatGPT · 出口 ${r.gpt ?? '—'} · HTTP ${r.gpt_status ?? '—'}`,
+          ...describeAiService('ChatGPT', r.gpt_ok, r.gpt, r.gpt_status),
         },
         {
           name: 'Claude',
-          state:
-            r.claude_ok === true
-              ? 'ok'
-              : r.claude_ok === false
-                ? 'bad'
-                : 'unknown',
-          tag:
-            r.claude_ok === false
-              ? '受限'
-              : r.claude
-                ? `${flag(r.claude)} ${r.claude}`
-                : r.claude_ok
-                  ? '可用'
-                  : '—',
-          tip: `Claude · 出口 ${r.claude ?? '—'} · HTTP ${r.claude_status ?? '—'}`,
+          ...describeAiService(
+            'Claude',
+            r.claude_ok,
+            r.claude,
+            r.claude_status,
+          ),
         },
         {
           name: 'Google',
@@ -200,37 +259,52 @@ export default function NodeAuditDrawer({
             : r.challenge
               ? '需验证'
               : r.google_country
-                ? `${flag(r.google_country)} ${r.google_country}`
+                ? [flag(r.google_country), r.google_country]
+                    .filter(Boolean)
+                    .join(' ')
                 : r.google_status && r.google_status < 400
                   ? '正常'
                   : '—',
           tip: r.restricted
-            ? 'Google 地区定位异常（CN）'
-            : `Google 搜索 · ${r.challenge ? '触发人机验证' : r.google_status && r.google_status < 400 ? '正常' : '未返回状态'}`,
+            ? 'Google Play 地区定位异常（CN）'
+            : `Google Play · ${
+                r.challenge
+                  ? '触发人机验证'
+                  : r.google_country
+                    ? `认定地区 ${r.google_country}`
+                    : r.google_status && r.google_status < 400
+                      ? '正常'
+                      : '未返回状态'
+              }`,
         },
         {
           name: 'YouTube',
           state:
             r.media[0]?.status === 'Yes'
               ? 'ok'
-              : r.media[0]?.status === 'No'
+              : r.media[0]?.status === 'No' ||
+                  r.media[0]?.status?.startsWith('Failed')
                 ? 'bad'
                 : 'unknown',
           tag:
             r.media[0]?.status === 'No'
-              ? '受限'
-              : (() => {
-                  const code = stripRegionCode(r.media[0]?.region)
-                  return code
-                    ? `${flag(code)} ${code}`
-                    : r.media[0]?.status === 'Yes'
-                      ? '可用'
-                      : '—'
-                })(),
+              ? '地区受限'
+              : r.media[0]?.status?.startsWith('Failed')
+                ? '连接失败'
+                : (() => {
+                    const code = stripRegionCode(r.media[0]?.region)
+                    return code
+                      ? [flag(code), code].filter(Boolean).join(' ')
+                      : r.media[0]?.status === 'Yes'
+                        ? '可用'
+                        : '—'
+                  })(),
           tip:
             r.media[0]?.status === 'No'
-              ? 'YouTube Premium 提示当前地区不支持（IP 定位异常）'
-              : `YouTube 认定地区：${stripRegionCode(r.media[0]?.region) || '—'}`,
+              ? 'YouTube Premium 提示当前地区不支持（疑似 IP 定位异常）'
+              : r.media[0]?.status?.startsWith('Failed')
+                ? 'YouTube 请求超时或连接失败'
+                : `YouTube 认定地区：${stripRegionCode(r.media[0]?.region) || '—'}`,
         },
         {
           name: 'Netflix',
@@ -258,42 +332,72 @@ export default function NodeAuditDrawer({
             r.media[2]?.status === 'Yes'
               ? 'ok'
               : r.media[2]?.status === 'No' ||
-                  r.media[2]?.status?.startsWith('No ')
+                  r.media[2]?.status?.startsWith('No ') ||
+                  r.media[2]?.status?.startsWith('Failed')
                 ? 'bad'
                 : 'unknown',
           tag:
-            r.media[2]?.status === 'No' || r.media[2]?.status?.startsWith('No ')
-              ? '不可用'
-              : (() => {
-                  const code = stripRegionCode(r.media[2]?.region)
-                  return code
-                    ? `${flag(code)} ${code}`
-                    : r.media[2]?.status === 'Yes'
-                      ? '可用'
-                      : '—'
-                })(),
-          tip: `Disney+: ${r.media[2]?.status ?? '—'}`,
+            r.media[2]?.status === 'No (IP Banned By Disney+)'
+              ? 'IP 被拒'
+              : r.media[2]?.status === 'No' ||
+                  r.media[2]?.status?.startsWith('No ')
+                ? '地区受限'
+                : r.media[2]?.status?.startsWith('Failed')
+                  ? '连接失败'
+                  : (() => {
+                      const code = stripRegionCode(r.media[2]?.region)
+                      return code
+                        ? [flag(code), code].filter(Boolean).join(' ')
+                        : r.media[2]?.status === 'Yes'
+                          ? '可用'
+                          : '—'
+                    })(),
+          tip:
+            r.media[2]?.status === 'No (IP Banned By Disney+)'
+              ? 'Disney+ 封禁了该出口 IP'
+              : r.media[2]?.status === 'No' ||
+                  r.media[2]?.status?.startsWith('No ')
+                ? 'Disney+ 当前地区不可用'
+                : r.media[2]?.status?.startsWith('Failed')
+                  ? 'Disney+ 请求超时或连接失败'
+                  : `Disney+ 可用${stripRegionCode(r.media[2]?.region) ? ` · ${stripRegionCode(r.media[2]?.region)}` : ''}`,
         },
         {
           name: 'TikTok',
           state:
             r.media[3]?.status === 'Yes'
               ? 'ok'
-              : r.media[3]?.status === 'No'
+              : r.media[3]?.status === 'No' ||
+                  r.media[3]?.status?.startsWith('Failed')
                 ? 'bad'
                 : 'unknown',
           tag:
             r.media[3]?.status === 'No'
-              ? '不可用'
-              : (() => {
-                  const code = stripRegionCode(r.media[3]?.region)
-                  return code
-                    ? `${flag(code)} ${code}`
-                    : r.media[3]?.status === 'Yes'
-                      ? '可用'
-                      : '—'
-                })(),
-          tip: `TikTok: ${r.media[3]?.status ?? '—'}`,
+              ? '地区受限'
+              : r.media[3]?.status?.startsWith('Failed')
+                ? '连接失败'
+                : (() => {
+                    const code = stripRegionCode(r.media[3]?.region)
+                    return code
+                      ? [flag(code), code].filter(Boolean).join(' ')
+                      : r.media[3]?.status === 'Yes'
+                        ? '可用'
+                        : '—'
+                  })(),
+          tip:
+            r.media[3]?.status === 'No'
+              ? 'TikTok 当前地区不可用'
+              : r.media[3]?.status?.startsWith('Failed')
+                ? 'TikTok 请求超时或连接失败'
+                : (() => {
+                    const code = stripRegionCode(r.media[3]?.region)
+                    const raw = rawRegionLabel(r.media[3]?.region)
+                    return code
+                      ? `TikTok 可用 · 地区 ${code}`
+                      : raw
+                        ? `TikTok 可用（分区：${raw}）`
+                        : 'TikTok 可用'
+                  })(),
         },
         {
           name: 'GitHub',

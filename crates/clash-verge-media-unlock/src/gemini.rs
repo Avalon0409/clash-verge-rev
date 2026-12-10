@@ -74,36 +74,32 @@ pub async fn gemini_web(client: &Client) -> GeminiWeb {
         .filter(|code| code.bytes().all(|c| c.is_ascii_uppercase()));
 
     let region = code3.map(alpha3_to_alpha2);
-
-    if let Some(code) = code3 {
-        if BLOCKED_CODES.contains(&code) {
-            return GeminiWeb {
-                supported: Some(false),
-                region: region.clone(),
-                reason: format!("地区不支持 ({})", region.as_deref().unwrap_or(code)),
-                http_status: Some(status),
-            };
-        }
-        return GeminiWeb {
-            supported: Some(true),
-            region: region.clone(),
-            reason: format!("网页端可用 ({})", region.as_deref().unwrap_or(code)),
-            http_status: Some(status),
-        };
-    }
-
     let lower = body.to_ascii_lowercase();
-    if final_url.contains("/faq")
+    let explicitly_unsupported = final_url.contains("/faq")
         || lower.contains("not available in your country")
         || lower.contains("currently isn't supported in your country")
         || lower.contains("isn't supported in your country")
         || body.contains("45631641\\\":false")
-        || body.contains("45631641\":false")
-    {
+        || body.contains("45631641\":false");
+
+    if explicitly_unsupported || code3.is_some_and(|code| BLOCKED_CODES.contains(&code)) {
+        let reason = match region.as_deref() {
+            Some(r) => format!("地区不支持 ({r})"),
+            None => "地区不支持".into(),
+        };
         return GeminiWeb {
             supported: Some(false),
             region,
-            reason: "地区不支持".into(),
+            reason,
+            http_status: Some(status),
+        };
+    }
+
+    if let Some(code) = code3 {
+        return GeminiWeb {
+            supported: Some(true),
+            region: region.clone(),
+            reason: format!("网页端可用 ({})", region.as_deref().unwrap_or(code)),
             http_status: Some(status),
         };
     }

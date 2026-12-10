@@ -476,6 +476,7 @@ mod tests {
                 &cache,
                 &helper.delay,
                 &nodes[i].node_name,
+                None,
             )
         };
         let (first, second) = tokio::join!(probe(0), probe(1));

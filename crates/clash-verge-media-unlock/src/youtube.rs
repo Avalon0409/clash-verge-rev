@@ -6,8 +6,16 @@ use super::UnlockItem;
 
 pub(crate) const YOUTUBE_PREMIUM_NAME: &str = "YouTube Premium";
 
+const YOUTUBE_GDPR_COOKIE: &str = "SOCS=CAISNQgDEitib3FfaWRlbnRpdHlmcm9udGVuZHVpc2VydmVyXzIwMjMwODI5LjA3X3AxGgJlbiADGgYIgJnPpwY; CONSENT=YES+cb";
+
 pub(super) async fn check_youtube_premium(client: &Client) -> UnlockItem {
-    let Ok(response) = client.get("https://www.youtube.com/premium?hl=en").send().await else {
+    let Ok(response) = client
+        .get("https://www.youtube.com/premium?hl=en")
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .header(reqwest::header::COOKIE, YOUTUBE_GDPR_COOKIE)
+        .send()
+        .await
+    else {
         return UnlockItem::checked(YOUTUBE_PREMIUM_NAME, "Failed", None);
     };
 

@@ -242,6 +242,8 @@ fn classify_ip_class(geo: &Value, fallback_org: Option<&str>) -> (&'static str, 
         "sakura",
         "contabo",
         "kamatera",
+        "lightnode",
+        "baxet",
         "host",
         "cloud",
         "server",
@@ -340,14 +342,14 @@ fn unreachable_report() -> Value {
         "gpt_ok": false, "claude_ok": false, "gemini_ok": false,
         "gemini_region": null, "gemini_reason": "外网不通",
         "google_country": null, "google_status": null,
-        "google_api": null, "challenge": null, "restricted": false,
+        "google_api": null, "gemini_api_state": null, "challenge": null, "restricted": false,
         "drift": false, "consistent": 0, "ping_reset": false, "ping_status": null,
         "netflix": {
             "licensed": { "title_id": "81280792", "http_status": null, "catalog_page": false, "region": null },
             "original": { "title_id": "80018499", "http_status": null, "catalog_page": false, "region": null }
         },
         "nf": 0, "media": [], "github": null,
-        "checked_at": chrono::Utc::now().timestamp_millis(), "score_version": 7
+        "checked_at": chrono::Utc::now().timestamp_millis(), "score_version": 10
     })
 }
 fn consistency(countries: [Option<&str>; 4]) -> (bool, u8) {
@@ -366,12 +368,180 @@ fn consistency(countries: [Option<&str>; 4]) -> (bool, u8) {
     };
     (drift, consistent)
 }
+fn parse_play_region(html: &str) -> Option<String> {
+    for key in ["\"zQmIje\":\"", "\"fjF0tb\":\""] {
+        if let Some((_, after)) = html.split_once(key) {
+            let bytes = after.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_uppercase()
+                && bytes[1].is_ascii_uppercase()
+                && bytes[2] == b'"'
+            {
+                return Some(after[..2].to_owned());
+            }
+        }
+    }
+    None
+}
+
+async fn inspect_google_play(resp: Option<reqwest::Response>) -> (Option<u16>, Option<bool>, Option<String>) {
+    let Some(mut r) = resp else {
+        return (None, None, None);
+    };
+    let status = r.status().as_u16();
+    let challenge = if status == 429 || r.url().path().contains("/sorry") {
+        Some(true)
+    } else if r.status().is_success() {
+        Some(false)
+    } else {
+        None
+    };
+    if !r.status().is_success() {
+        return (Some(status), challenge, None);
+    }
+    let mut buf = Vec::with_capacity(65536);
+    while buf.len() < 262_144 {
+        match r.chunk().await {
+            Ok(Some(chunk)) => {
+                buf.extend_from_slice(&chunk);
+                let text = String::from_utf8_lossy(&buf);
+                if let Some(region) = parse_play_region(&text) {
+                    return (Some(status), challenge, Some(region));
+                }
+            }
+            _ => break,
+        }
+    }
+    let region = parse_play_region(&String::from_utf8_lossy(&buf));
+    (Some(status), challenge, region)
+}
+
+fn resolve_google_region(
+    play_region: Option<String>,
+    yt_region: Option<&str>,
+    gemini_region: Option<&str>,
+) -> (Option<String>, bool) {
+    let cn_restricted = play_region.as_deref() == Some("CN")
+        || yt_region == Some("CN")
+        || gemini_region == Some("CN");
+    if cn_restricted {
+        (Some("CN".to_owned()), true)
+    } else {
+        (play_region, false)
+    }
+}
+
+const GEMINI_COUNT_TOKENS_URL: &str =
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:countTokens";
+
+async fn check_gemini_api(client: &Client, api_key: Option<&str>) -> (Option<u16>, Option<&'static str>) {
+    let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) else {
+        return (None, None);
+    };
+    let Ok(resp) = client
+        .post(GEMINI_COUNT_TOKENS_URL)
+        .header("x-goog-api-key", key)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(r#"{"contents":[{"parts":[{"text":"a"}]}]}"#)
+        .send()
+        .await
+    else {
+        return (None, Some("error"));
+    };
+    let status = resp.status().as_u16();
+    if status == 429 {
+        return (Some(status), Some("rate_limited"));
+    }
+    let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+    if status == 200 && body["totalTokens"].is_number() {
+        return (Some(status), Some("ok"));
+    }
+    let msg = body["error"]["message"].as_str().unwrap_or("").to_ascii_lowercase();
+    let reason = body["error"]["details"]
+        .as_array()
+        .and_then(|arr| arr.iter().find_map(|d| d["reason"].as_str()))
+        .unwrap_or("");
+    let state = if msg.contains("location is not supported") || msg.contains("region") {
+        "region_denied"
+    } else if msg.contains("api key not valid")
+        || msg.contains("api key expired")
+        || reason == "API_KEY_INVALID"
+        || status == 401
+    {
+        "invalid_key"
+    } else {
+        "error"
+    };
+    (Some(status), Some(state))
+}
+
+fn resolve_gemini_access(
+    web_supported: Option<bool>,
+    web_region: Option<&str>,
+    web_reason: &str,
+    api_state: Option<&'static str>,
+    challenge: Option<bool>,
+    cn_restricted: bool,
+) -> (bool, String, u8) {
+    let web_region_denied = matches!(web_region, Some("CN" | "HK"));
+    let web_ok = !web_region_denied && web_supported == Some(true);
+    match api_state {
+        Some("region_denied") => {
+            let reason = if web_ok {
+                "仅网页可用 · API 地区不支持（反重力不可用）".to_owned()
+            } else {
+                "API 地区不支持（反重力不可用）".to_owned()
+            };
+            (false, reason, 0)
+        }
+        Some("ok") => {
+            let reason = if web_ok {
+                "网页端与 API 均可用（支持反重力）".to_owned()
+            } else {
+                "API 实测可用（支持反重力）".to_owned()
+            };
+            let pts = if challenge == Some(true) { 6 } else { 10 };
+            (true, reason, pts)
+        }
+        _ => {
+            if web_ok && cn_restricted {
+                let mut reason = "仅网页分流可用 · Google 定位 CN（App / 反重力大概率不可用，建议开启 API 实测）".to_owned();
+                if api_state == Some("invalid_key") {
+                    reason = format!("{reason} · Gemini API Key 无效");
+                } else if api_state == Some("rate_limited") {
+                    reason = format!("{reason} · API 限流");
+                }
+                return (false, reason, 3);
+            }
+            let mut reason = if web_region_denied && !web_reason.contains("地区不支持") {
+                format!("地区不支持 ({})", web_region.unwrap_or(""))
+            } else {
+                web_reason.to_owned()
+            };
+            if api_state == Some("invalid_key") {
+                reason = format!("{reason} · Gemini API Key 无效");
+            } else if api_state == Some("rate_limited") {
+                reason = format!("{reason} · API 限流");
+            }
+            let pts = if !web_ok {
+                0
+            } else if challenge == Some(true) {
+                6
+            } else {
+                10
+            };
+            (web_ok, reason, pts)
+        }
+    }
+}
+
 pub async fn run(
     port: u16,
     password: &str,
     cache: &Mutex<IpCache>,
     delay: &super::helper::DelayTest,
     node_name: &str,
+    gemini_key: Option<&str>,
 ) -> Result<Value> {
     let client = client(port, Some(password))?;
     let ms = native_delay(delay, node_name).await?;
@@ -429,10 +599,15 @@ pub async fn run(
         clash_verge_media_unlock::gemini_web(&client),
         clash_verge_media_unlock::check_media_unlock_item(&client, "Disney+"),
         clash_verge_media_unlock::check_media_unlock_item(&client, "TikTok"),
-        client.get("https://www.google.com/ncr").send(),
         client
-            .get("https://generativelanguage.googleapis.com/v1beta/models")
+            .get("https://play.google.com/store/games?hl=en")
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .header(
+                reqwest::header::COOKIE,
+                "SOCS=CAISNQgDEitib3FfaWRlbnRpdHlmcm9udGVuZHVpc2VydmVyXzIwMjMwODI5LjA3X3AxGgJlbiADGgYIgJnPpwY; CONSENT=YES+cb",
+            )
             .send(),
+        check_gemini_api(&client, gemini_key),
         clash_verge_media_unlock::netflix_catalog(&client),
         client.head("https://ping0.cc").send(),
     );
@@ -492,43 +667,18 @@ pub async fn run(
         .region
         .as_deref()
         .map(|r| r.trim_start_matches(|c: char| !c.is_ascii()));
-    let google = google.ok();
-    let challenge = google.as_ref().and_then(|r| {
-        if r.status().as_u16() == 429 || r.url().path().contains("/sorry") {
-            Some(true)
-        } else if r.status().is_success() {
-            Some(false)
-        } else {
-            None
-        }
-    });
-    let google_api = google_api.ok();
-    let google_status = google_api.as_ref().map(|r| r.status().as_u16());
-    let google_country = google.as_ref().and_then(|r| {
-        r.url()
-            .query_pairs()
-            .find(|(k, _)| k == "gl")
-            .map(|(_, v)| v.to_ascii_uppercase())
-    });
-    let cn_restricted = [m_gemini.region.as_deref(), yt, google_country.as_deref()]
-        .into_iter()
-        .flatten()
-        .any(|v| v == "CN");
+    let (google_http_status, challenge, play_region) = inspect_google_play(google.ok()).await;
+    let (google_status, gemini_api_state) = google_api;
+    let (google_country, cn_restricted) = resolve_google_region(play_region, yt, m_gemini.region.as_deref());
     let restricted = cn_restricted;
-    let gemini_region_denied = matches!(m_gemini.region.as_deref(), Some("CN" | "HK"));
-    let gemini_ok = !gemini_region_denied && m_gemini.supported == Some(true);
-    let gemini_reason = if gemini_region_denied && !m_gemini.reason.contains("地区不支持") {
-        format!("地区不支持 ({})", m_gemini.region.as_deref().unwrap_or(""))
-    } else {
-        m_gemini.reason.clone()
-    };
-    let gemini_points: u8 = if !gemini_ok {
-        0
-    } else if challenge == Some(true) {
-        6
-    } else {
-        10
-    };
+    let (gemini_ok, gemini_reason, gemini_points) = resolve_gemini_access(
+        m_gemini.supported,
+        m_gemini.region.as_deref(),
+        &m_gemini.reason,
+        gemini_api_state,
+        challenge,
+        cn_restricted,
+    );
     let nf: u8 = match netflix.status() {
         "Yes" => 3,
         "Originals Only" => 1,
@@ -611,11 +761,11 @@ pub async fn run(
         "gpt_status":ga.1,"claude_status":ca.1,
         "gpt_ok":gpt_points >= 5,"claude_ok":claude_points >= 5,"gemini_ok":gemini_ok,
         "gemini_region":m_gemini.region,"gemini_reason":gemini_reason,
-        "google_country":google_country.or_else(|| cn_restricted.then(|| "CN".to_string())),"google_status":google.map(|r|r.status().as_u16()),
-        "google_api":google_status,"challenge":challenge,"restricted":restricted,
+        "google_country":google_country,"google_status":google_http_status,
+        "google_api":google_status,"gemini_api_state":gemini_api_state,"challenge":challenge,"restricted":restricted,
         "drift":drift,"consistent":consistent,"ping_reset":blocked,"ping_status":ping.ok().map(|r|r.status().as_u16()),
         "netflix":netflix,"nf":nf,"media":media,"github":github,
-        "checked_at":chrono::Utc::now().timestamp_millis(),"score_version":7
+        "checked_at":chrono::Utc::now().timestamp_millis(),"score_version":10
     }))
 }
 
@@ -645,6 +795,65 @@ pub fn apply_entry(report: &mut Value, entry: &std::collections::BTreeSet<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gemini_api_probe_overrides_false_green_web_unlock() {
+        // Web says JP ok, but countTokens API returns region_denied -> must fail with 0 pts
+        let (ok, reason, pts) = resolve_gemini_access(
+            Some(true),
+            Some("JP"),
+            "网页端可用",
+            Some("region_denied"),
+            Some(false),
+            false,
+        );
+        assert!(!ok);
+        assert_eq!(pts, 0);
+        assert!(reason.contains("API 地区不支持"));
+
+        // Both web and API ok -> 10 pts (even if Google Play says CN, verified API wins)
+        let (ok2, _, pts2) = resolve_gemini_access(Some(true), Some("TW"), "网页端可用", Some("ok"), Some(false), true);
+        assert!(ok2);
+        assert_eq!(pts2, 10);
+
+        // No API key, web routed to SG, but Google Play mapped to CN -> downgraded warning with low score
+        let (ok_cn, reason_cn, pts_cn) =
+            resolve_gemini_access(Some(true), Some("SG"), "网页端可用", None, Some(false), true);
+        assert!(!ok_cn);
+        assert_eq!(pts_cn, 3);
+        assert!(reason_cn.contains("Google 定位 CN"));
+
+        // Invalid key does not falsely penalize a non-CN web-available node
+        let (ok3, reason3, pts3) = resolve_gemini_access(
+            Some(true),
+            Some("SG"),
+            "网页端可用",
+            Some("invalid_key"),
+            Some(false),
+            false,
+        );
+        assert!(ok3);
+        assert_eq!(pts3, 10);
+        assert!(reason3.contains("Key 无效"));
+    }
+    #[test]
+    fn google_play_region_parsing_distinguishes_overseas_hk_and_cn() {
+        let jp_html = r#"<script>window.WIZ_global_data = {"GWsdKe":"en","fjF0tb":"JP","zQmIje":"JP"};</script>"#;
+        let hk_html = r#"<script>window.WIZ_global_data = {"GWsdKe":"en","fjF0tb":"HK","zQmIje":"HK"};</script>"#;
+        let cn_html = r#"<script>window.WIZ_global_data = {"GWsdKe":"en","fjF0tb":"CN","zQmIje":"CN"};</script>"#;
+        assert_eq!(
+            resolve_google_region(parse_play_region(jp_html), Some("JP"), Some("JP")),
+            (Some("JP".into()), false)
+        );
+        assert_eq!(
+            resolve_google_region(parse_play_region(hk_html), Some("HK"), Some("HK")),
+            (Some("HK".into()), false)
+        );
+        // JP node with Gemini routed to SG, but Google Play mapped to CN -> CN restricted
+        assert_eq!(
+            resolve_google_region(parse_play_region(cn_html), None, Some("SG")),
+            (Some("CN".into()), true)
+        );
+    }
     #[test]
     fn latency_boundaries() {
         assert_eq!(
@@ -686,7 +895,10 @@ mod cache_tests {
             entries: HashMap::from([(ip, json!({"hosting":true}))]),
         };
         let client = client(1, None)?;
-        assert_eq!(cache.lookup(&client, ip).await.context("Missing cached ip")?["hosting"], true);
+        assert_eq!(
+            cache.lookup(&client, ip).await.context("Missing cached ip")?["hosting"],
+            true
+        );
         assert!(cache.lookup(&client, "192.0.2.2".parse()?).await.is_none());
         assert_eq!(cache.entries.len(), 1);
         Ok(())
