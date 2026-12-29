@@ -1,3 +1,9 @@
+## v2.5.17
+
+- 修复 macOS TUN 模式下 `DIRECT` UDP 短连接端口碰撞引发的单核满载与流量自环问题（内核升级至 `v1.19.32-app-dns-11`，同步上游 mihomo PR #3616）。
+- 日志与连接页精简 `ApplicationProcess` 规则内容展示。
+- Windows 安装包升级时提示退出正在运行的应用并重装系统服务。
+
 ## v2.5.16
 
 - 全订阅节点体检新增可选免费 Gemini API 地区实测（0 费用 `countTokens`）与新手创建引导，默认按 IPv4 目标对齐 App Proxy 真实出站方式，并在地区受限时自动补测域名路径作对照。
