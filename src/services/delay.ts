@@ -327,14 +327,18 @@ class DelayManager {
     try {
       debugLog(`[DelayManager] 调用API测试延迟，代理: ${name}, URL: ${url}`)
 
-      const timeoutPromise = new Promise<ProxyDelay>((resolve) => {
-        setTimeout(() => resolve({ delay: 0 }), timeout)
-      })
-
-      const result = await Promise.race([
-        this.unifiedDelayCheck(apiName, url, timeout, providerName),
-        timeoutPromise,
-      ])
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let result: ProxyDelay
+      try {
+        result = await Promise.race([
+          this.unifiedDelayCheck(apiName, url, timeout, providerName),
+          new Promise<ProxyDelay>((resolve) => {
+            timer = setTimeout(() => resolve({ delay: 0 }), timeout)
+          }),
+        ])
+      } finally {
+        clearTimeout(timer)
+      }
 
       const elapsedTime = Date.now() - startTime
       if (elapsedTime < 500) {

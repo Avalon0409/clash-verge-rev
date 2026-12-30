@@ -329,8 +329,8 @@ impl PrfItem {
                 {
                     let sub_info = v.to_str().unwrap_or("");
                     extra = Some(PrfExtra {
-                        upload: help::parse_str(sub_info, "upload").unwrap_or(0),
-                        download: help::parse_str(sub_info, "download").unwrap_or(0),
+                        upload: parse_usage(sub_info, "upload"),
+                        download: parse_usage(sub_info, "download"),
                         total: help::parse_str(sub_info, "total").unwrap_or(0),
                         expire: help::parse_str(sub_info, "expire").unwrap_or(0),
                     });
@@ -615,4 +615,21 @@ fn fix_dirty_url(input: &str) -> Result<Url> {
     }
 
     Ok(url)
+}
+
+fn parse_usage(info: &str, key: &str) -> u64 {
+    help::parse_str::<u64>(info, key)
+        .or_else(|| {
+            help::parse_str::<f64>(info, key)
+                .filter(|v| v.is_finite() && *v >= 0.0 && *v < u64::MAX as f64)
+                .map(|v| v as u64)
+        })
+        .unwrap_or(0)
+}
+
+#[test]
+fn parses_fractional_usage_values() {
+    let info = "upload=21679083060.1; download=5684389285.4";
+    assert_eq!(parse_usage(info, "upload"), 21679083060);
+    assert_eq!(parse_usage(info, "download"), 5684389285);
 }

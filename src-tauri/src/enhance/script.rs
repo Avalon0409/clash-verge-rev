@@ -49,7 +49,18 @@ pub(super) async fn use_script(script: String, config: Mapping, name: String) ->
             // Compared against the config as handed in, not the lowercased copy the script saw.
             let changed_keys = result
                 .iter()
-                .filter(|(key, value)| config.get(key) != Some(value))
+                .filter(|(key, value)| {
+                    let old = config.get(key);
+                    // JSON.stringify emits an unchanged 60.0 as 60.
+                    if let Some(serde_yaml_ng::Value::Number(n)) = old
+                        && n.is_f64()
+                        && let Some(integer) = value.as_i64()
+                        && integer.unsigned_abs() <= 9_007_199_254_740_991
+                    {
+                        return n.as_f64() != Some(integer as f64);
+                    }
+                    old != Some(value)
+                })
                 .filter_map(|(key, _)| {
                     let mut key: String = key.as_str()?.into();
                     key.make_ascii_lowercase();
@@ -221,4 +232,17 @@ fn escape_js_string_for_single_quote(s: &str) -> String {
         .replace('\n', "\\n") // 添加换行符转义
         .replace('\r', "\\r") // 添加回车转义
         .into()
+}
+
+#[tokio::test]
+async fn script_keeps_safe_integer_ports() -> anyhow::Result<()> {
+    let (result, changed, _) = use_script(
+        "function main(c) { c.proxies[0].port = 54590 / 2; return c }".into(),
+        serde_yaml_ng::from_str("interval: 60.0\nproxies: [{}]")?,
+        "test".into(),
+    )
+    .await;
+    assert_eq!(result["proxies"][0]["port"].as_u64(), Some(27295));
+    assert_eq!(changed, vec![String::from("proxies")]);
+    Ok(())
 }

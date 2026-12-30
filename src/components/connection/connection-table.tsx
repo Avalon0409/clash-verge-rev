@@ -217,20 +217,45 @@ const getConnectionCellValue = (
   }
 }
 
-const compareConnectionCellValue = (
-  field: ColumnField,
-  left: IConnectionsItem,
-  right: IConnectionsItem,
+type TrafficSortField = 'download' | 'upload' | 'dlSpeed' | 'ulSpeed'
+type DisplaySortField = Exclude<ColumnField, TrafficSortField>
+
+const sortByConnectionKey = (
+  connections: IConnectionsItem[],
+  field: DisplaySortField,
+  direction: number,
   getSnapshot: (row: IConnectionsItem) => TableRowSnapshot,
 ) => {
-  const leftValue = getConnectionCellValue(field, getSnapshot(left))
-  const rightValue = getConnectionCellValue(field, getSnapshot(right))
+  return connections
+    .map((row) => ({
+      row,
+      key: getConnectionCellValue(field, getSnapshot(row)),
+    }))
+    .sort((a, b) => {
+      const order =
+        typeof a.key === 'number'
+          ? (Number(a.key) || 0) - (Number(b.key) || 0)
+          : String(a.key).localeCompare(String(b.key))
+      return order * direction
+    })
+    .map(({ row }) => row)
+}
 
-  if (typeof leftValue === 'number' || typeof rightValue === 'number') {
-    return (Number(leftValue) || 0) - (Number(rightValue) || 0)
+const compareConnectionTraffic = (
+  field: TrafficSortField,
+  left: IConnectionsItem,
+  right: IConnectionsItem,
+) => {
+  switch (field) {
+    case 'download':
+      return (left.download ?? 0) - (right.download ?? 0)
+    case 'upload':
+      return (left.upload ?? 0) - (right.upload ?? 0)
+    case 'dlSpeed':
+      return (left.curDownload ?? 0) - (right.curDownload ?? 0)
+    case 'ulSpeed':
+      return (left.curUpload ?? 0) - (right.curUpload ?? 0)
   }
-
-  return String(leftValue ?? '').localeCompare(String(rightValue ?? ''))
 }
 
 const renderCell = (
@@ -492,6 +517,11 @@ export const ConnectionTable = (props: Props) => {
       .filter((column): column is BaseColumn => Boolean(column))
   }, [baseColumns, columnOrder])
 
+  const [resizingColumn, setResizingColumn] = useState<{
+    field: ColumnField
+    width: number
+  } | null>(null)
+
   const visibleColumns = useMemo<DisplayColumn[]>(() => {
     return orderedColumns
       .filter(
@@ -499,13 +529,18 @@ export const ConnectionTable = (props: Props) => {
       )
       .map((column) => ({
         ...column,
-        size: resolveColumnSize(column, columnWidths?.[column.field]),
+        size:
+          resizingColumn?.field === column.field
+            ? resizingColumn.width
+            : resolveColumnSize(column, columnWidths?.[column.field]),
       }))
-  }, [columnVisibilityModel, columnWidths, orderedColumns])
+  }, [columnVisibilityModel, columnWidths, orderedColumns, resizingColumn])
 
   const [sorting, setSorting] = useState<SortingState | null>(null)
   const [viewport, setViewport] = useState({ scrollTop: 0, height: 0 })
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
+  const resizeCleanupRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => resizeCleanupRef.current?.(), [])
   const rowSnapshotCacheRef = useRef(new Map<string, TableRowSnapshot>())
   const getRowSnapshot = useCallback((row: IConnectionsItem) => {
     const cache = rowSnapshotCacheRef.current
@@ -582,13 +617,21 @@ export const ConnectionTable = (props: Props) => {
   const sortedConnections = useMemo(() => {
     if (!sorting) return connections
 
-    const direction = sorting.desc ? -1 : 1
-    return [...connections].sort(
-      (left, right) =>
-        compareConnectionCellValue(sorting.id, left, right, getRowSnapshot) *
-        direction,
-    )
-  }, [connections, sorting, getRowSnapshot])
+    const { id, desc } = sorting
+    const direction = desc ? -1 : 1
+    if (
+      id === 'download' ||
+      id === 'upload' ||
+      id === 'dlSpeed' ||
+      id === 'ulSpeed'
+    ) {
+      return [...connections].sort(
+        (left, right) => compareConnectionTraffic(id, left, right) * direction,
+      )
+    }
+
+    return sortByConnectionKey(connections, id, direction, getRowSnapshot)
+  }, [connections, getRowSnapshot, sorting])
 
   const tableWidth = useMemo(
     () => visibleColumns.reduce((total, column) => total + column.size, 0),
@@ -656,6 +699,7 @@ export const ConnectionTable = (props: Props) => {
   )
 
   const handleResetColumns = useCallback(() => {
+    resizeCleanupRef.current?.()
     setColumnVisibilityModel({})
     setColumnOrder(baseColumns.map((column) => column.field))
     setColumnWidths({})
@@ -679,15 +723,21 @@ export const ConnectionTable = (props: Props) => {
       minWidth: number,
       maxWidth: number | undefined,
     ) => {
+      resizeCleanupRef.current?.()
+      let latestWidth = startWidth
+      let dirty = false
+      let rafId: number | null = null
+
       const handleMove = (clientX: number) => {
-        const nextWidth = Math.max(
-          minWidth,
-          startWidth + clientX - startClientX,
-        )
-        setColumnWidths((prev) => ({
-          ...(prev ?? {}),
-          [field]: maxWidth ? Math.min(maxWidth, nextWidth) : nextWidth,
-        }))
+        const clamped = Math.max(minWidth, startWidth + clientX - startClientX)
+        latestWidth = maxWidth ? Math.min(maxWidth, clamped) : clamped
+        dirty = true
+        if (rafId === null) {
+          rafId = window.requestAnimationFrame(() => {
+            rafId = null
+            setResizingColumn({ field, width: latestWidth })
+          })
+        }
       }
 
       const handleMouseMove = (event: MouseEvent) => handleMove(event.clientX)
@@ -695,19 +745,34 @@ export const ConnectionTable = (props: Props) => {
         const touch = event.touches[0]
         if (touch) handleMove(touch.clientX)
       }
-      const cleanup = () => {
+      const removeListeners = () => {
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId)
+          rafId = null
+        }
         window.removeEventListener('mousemove', handleMouseMove)
-        window.removeEventListener('mouseup', cleanup)
+        window.removeEventListener('mouseup', finishResize)
         window.removeEventListener('touchmove', handleTouchMove)
-        window.removeEventListener('touchend', cleanup)
-        window.removeEventListener('touchcancel', cleanup)
+        window.removeEventListener('touchend', finishResize)
+        window.removeEventListener('touchcancel', finishResize)
+        resizeCleanupRef.current = null
+        setResizingColumn(null)
+      }
+      const finishResize = () => {
+        removeListeners()
+        if (!dirty) return
+        setColumnWidths((prev) => ({
+          ...(prev ?? {}),
+          [field]: latestWidth,
+        }))
       }
 
+      resizeCleanupRef.current = removeListeners
       window.addEventListener('mousemove', handleMouseMove)
-      window.addEventListener('mouseup', cleanup)
+      window.addEventListener('mouseup', finishResize)
       window.addEventListener('touchmove', handleTouchMove, { passive: true })
-      window.addEventListener('touchend', cleanup)
-      window.addEventListener('touchcancel', cleanup)
+      window.addEventListener('touchend', finishResize)
+      window.addEventListener('touchcancel', finishResize)
     },
     [setColumnWidths],
   )

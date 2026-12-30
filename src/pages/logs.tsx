@@ -4,7 +4,7 @@ import {
   SwapVertRounded,
 } from '@mui/icons-material'
 import { Box, Button, IconButton, MenuItem } from '@mui/material'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import {
@@ -19,9 +19,11 @@ import {
 import LogItem from '@/components/log/log-item'
 import { useClashLog } from '@/hooks/use-clash-log'
 import { useLogData } from '@/hooks/use-log-data'
+import { useVisibility } from '@/hooks/use-visibility'
 
 const LogPage = () => {
   const { t } = useTranslation()
+  const pageVisible = useVisibility()
   const [clashLog, setClashLog] = useClashLog()
   const enableLog = clashLog.enable
   const logState = clashLog.logFilter
@@ -33,28 +35,25 @@ const LogPage = () => {
   const {
     response: { data: logData },
     refreshGetClashLog,
-  } = useLogData()
+  } = useLogData({ enabled: pageVisible })
 
   const filterLogs = useMemo(() => {
     if (!logData || logData.length === 0) {
       return []
     }
 
-    // Server-side filtering handles level filtering via query parameters
-    // We only need to apply search filtering here
+    const hasSearch = Boolean(searchState?.text)
+    if (!hasSearch && logState === 'all') return logData
+
     return logData.filter((data) => {
-      // 构建完整的搜索文本，包含时间、类型和内容
+      if (logState !== 'all' && !data.type.includes(logState)) return false
+      if (!hasSearch) return true
+
       const searchText =
         `${data.time || ''} ${data.type} ${data.payload}`.toLowerCase()
-
-      const matchesSearch = match(searchText)
-
-      return (
-        (logState == 'all' ? true : data.type.includes(logState)) &&
-        matchesSearch
-      )
+      return match(searchText)
     })
-  }, [logData, logState, match])
+  }, [logData, logState, match, searchState?.text])
 
   const filteredLogs = useMemo(
     () => (isDescending ? [...filterLogs].reverse() : filterLogs),
@@ -63,6 +62,12 @@ const LogPage = () => {
 
   const scrollRef = useRef({ isNearBottom: true })
   const virtuosoRef = useRef<VirtualListHandle>(null)
+
+  const handleScroll = useCallback((event: Event) => {
+    const element = event.currentTarget as HTMLDivElement
+    scrollRef.current.isNearBottom =
+      element.scrollHeight - element.scrollTop - element.clientHeight <= 20
+  }, [])
 
   useEffect(() => {
     if (!isDescending && scrollRef.current.isNearBottom) {
@@ -189,12 +194,7 @@ const LogPage = () => {
           renderItem={(i) => (
             <LogItem value={filteredLogs[i]} searchState={searchState} />
           )}
-          onScroll={(event) => {
-            const element = event.currentTarget as HTMLDivElement
-            scrollRef.current.isNearBottom =
-              element.scrollHeight - element.scrollTop - element.clientHeight <=
-              20
-          }}
+          onScroll={handleScroll}
           style={{ flex: 1 }}
         />
       ) : (

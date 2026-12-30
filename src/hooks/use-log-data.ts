@@ -55,7 +55,8 @@ const appendLogs = (
   return base.slice(dropFromBase).concat(incoming)
 }
 
-export const useLogData = () => {
+export const useLogData = (options?: { enabled?: boolean }) => {
+  const enabled = options?.enabled ?? true
   const [clashLog] = useClashLog()
   const enableLog = clashLog.enable
   const logLevel = clashLog.logLevel.toUpperCase() as LogLevel
@@ -64,7 +65,8 @@ export const useLogData = () => {
 
   const { response, refresh, setData } = useMihomoWsSubscription<ILogItem[]>({
     storageKey: 'mihomo_logs_date',
-    buildSubscriptKey: (date) => (enableLog ? `getClashLog-${date}` : null),
+    buildSubscriptKey: (date) =>
+      enableLog && enabled ? `getClashLog-${date}` : null,
     fallbackData: [],
     connect: () => MihomoWebSocket.connect_logs(logLevel),
     setupHandlers: ({ next, scheduleReconnect, isMounted }) => {

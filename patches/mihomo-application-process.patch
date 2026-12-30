@@ -1,3 +1,76 @@
+diff --git a/adapter/adapter.go b/adapter/adapter.go
+index 6f20c08..422232b 100644
+--- a/adapter/adapter.go
++++ b/adapter/adapter.go
+@@ -275,6 +275,11 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
+ 
+ 	satisfied = resp != nil && (expectedStatus == nil || expectedStatus.Check(uint16(resp.StatusCode)))
+ 	t = uint16(time.Since(start) / time.Millisecond)
++	if t == 0 {
++		// a zero delay means a failed test to callers, so report a test
++		// that completed in under a millisecond as 1 ms
++		t = 1
++	}
+ 	return
+ }
+ 
+diff --git a/adapter/inbound/util.go b/adapter/inbound/util.go
+index 0cc1e76..81c3dde 100644
+--- a/adapter/inbound/util.go
++++ b/adapter/inbound/util.go
+@@ -16,9 +16,11 @@ func parseSocksAddr(target socks5.Addr) *C.Metadata {
+ 
+ 	switch target[0] {
+ 	case socks5.AtypDomainName:
++		// Convert before arithmetic so long domain lengths cannot overflow a byte.
++		domainEnd := 2 + int(target[1])
+ 		// trim for FQDN
+-		metadata.Host = strings.TrimRight(string(target[2:2+target[1]]), ".")
+-		metadata.DstPort = uint16((int(target[2+target[1]]) << 8) | int(target[2+target[1]+1]))
++		metadata.Host = strings.TrimRight(string(target[2:domainEnd]), ".")
++		metadata.DstPort = uint16(target[domainEnd])<<8 | uint16(target[domainEnd+1])
+ 	case socks5.AtypIPv4:
+ 		metadata.DstIP, _ = netip.AddrFromSlice(target[1 : 1+net.IPv4len])
+ 		metadata.DstPort = uint16((int(target[1+net.IPv4len]) << 8) | int(target[1+net.IPv4len+1]))
+diff --git a/adapter/inbound/util_test.go b/adapter/inbound/util_test.go
+new file mode 100644
+index 0000000..7db637f
+--- /dev/null
++++ b/adapter/inbound/util_test.go
+@@ -0,0 +1,33 @@
++package inbound
++
++import (
++	"fmt"
++	"strings"
++	"testing"
++
++	"github.com/metacubex/mihomo/transport/socks5"
++)
++
++func TestParseSocksAddrDomainLengths(t *testing.T) {
++	for length := 0; length <= 255; length++ {
++		t.Run(fmt.Sprint(length), func(t *testing.T) {
++			host := strings.Repeat("a", length)
++			addr := append(socks5.Addr{socks5.AtypDomainName, byte(length)}, []byte(host)...)
++			addr = append(addr, 0x12, 0x34)
++			got := parseSocksAddr(addr)
++			if got.Host != host || got.DstPort != 0x1234 {
++				t.Fatalf("length %d: host=%q port=%d", length, got.Host, got.DstPort)
++			}
++		})
++	}
++}
++
++func TestParseSocksAddrFQDN(t *testing.T) {
++	host := "example.com."
++	addr := append(socks5.Addr{socks5.AtypDomainName, byte(len(host))}, []byte(host)...)
++	addr = append(addr, 0x01, 0xbb)
++	got := parseSocksAddr(addr)
++	if got.Host != "example.com" || got.DstPort != 443 {
++		t.Fatalf("host=%q port=%d", got.Host, got.DstPort)
++	}
++}
 diff --git a/adapter/outbound/direct.go b/adapter/outbound/direct.go
 index 1e2b2ef..57653b7 100644
 --- a/adapter/outbound/direct.go
@@ -103,6 +176,77 @@ index 4afe8e0..4bb0d16 100644
  // CloneTo clone and overwrite elements to another LruCache
  func (c *LruCache[K, V]) CloneTo(n *LruCache[K, V]) {
  	c.mu.Lock()
+diff --git a/common/utils/range.go b/common/utils/range.go
+index 486bc18..cead426 100644
+--- a/common/utils/range.go
++++ b/common/utils/range.go
+@@ -88,6 +88,10 @@ func newIntRange[T constraints.Integer](s string, parseFn func(string) (T, error
+ 
+ func parseUnsigned[T constraints.Unsigned](s string) (T, error) {
+ 	if val, err := strconv.ParseUint(s, 10, 64); err == nil {
++		// reject values that don't fit in T instead of silently truncating them
++		if uint64(T(val)) != val {
++			return 0, &strconv.NumError{Func: "ParseUint", Num: s, Err: strconv.ErrRange}
++		}
+ 		return T(val), nil
+ 	} else {
+ 		return 0, err
+@@ -96,6 +100,10 @@ func parseUnsigned[T constraints.Unsigned](s string) (T, error) {
+ 
+ func parseSigned[T constraints.Signed](s string) (T, error) {
+ 	if val, err := strconv.ParseInt(s, 10, 64); err == nil {
++		// reject values that don't fit in T instead of silently truncating them
++		if int64(T(val)) != val {
++			return 0, &strconv.NumError{Func: "ParseInt", Num: s, Err: strconv.ErrRange}
++		}
+ 		return T(val), nil
+ 	} else {
+ 		return 0, err
+diff --git a/common/utils/ranges_test.go b/common/utils/ranges_test.go
+index 3ae829d..55604af 100644
+--- a/common/utils/ranges_test.go
++++ b/common/utils/ranges_test.go
+@@ -80,3 +80,40 @@ func TestMergeRanges(t *testing.T) {
+ 		assert.Equal(t, testRange.expected, testRange.ranges.Merge())
+ 	}
+ }
++
++func TestNewUnsignedRangesOutOfRange(t *testing.T) {
++	t.Parallel()
++	for _, s := range []string{
++		"65536",
++		"70000",
++		"80-65536",
++		"65536-80",
++		"443/65537",
++	} {
++		_, err := NewUnsignedRanges[uint16](s)
++		assert.Error(t, err, s)
++	}
++
++	for _, s := range []string{"256", "300", "0-256"} {
++		_, err := NewUnsignedRanges[uint8](s)
++		assert.Error(t, err, s)
++	}
++
++	ranges, err := NewUnsignedRanges[uint16]("0-65535")
++	assert.NoError(t, err)
++	assert.Equal(t, IntRanges[uint16]{NewRange[uint16](0, 65535)}, ranges)
++
++	ranges8, err := NewUnsignedRanges[uint8]("255")
++	assert.NoError(t, err)
++	assert.Equal(t, IntRanges[uint8]{NewRange[uint8](255, 255)}, ranges8)
++}
++
++func TestNewSignedRangesOutOfRange(t *testing.T) {
++	t.Parallel()
++	_, err := NewSignedRanges[int8]("128")
++	assert.Error(t, err)
++
++	ranges, err := NewSignedRanges[int8]("127")
++	assert.NoError(t, err)
++	assert.Equal(t, IntRanges[int8]{NewRange[int8](127, 127)}, ranges)
++}
 diff --git a/component/fakeip/cachefile.go b/component/fakeip/cachefile.go
 index 2ebb0d5..5278201 100644
 --- a/component/fakeip/cachefile.go
@@ -2126,8 +2270,32 @@ index 0000000..be3e366
 +		}
 +	}
 +}
+diff --git a/dns/doh.go b/dns/doh.go
+index 690973f..b56d8ff 100644
+--- a/dns/doh.go
++++ b/dns/doh.go
+@@ -383,10 +383,17 @@ func (doh *dnsOverHTTPS) createClient(ctx context.Context) (*http.Client, error)
+ // HTTP3 is enabled in the upstream options).  If this attempt is successful,
+ // it returns an HTTP3 transport, otherwise it returns the H1/H2 transport.
+ func (doh *dnsOverHTTPS) createTransport(ctx context.Context) (t http.RoundTripper, err error) {
++	// http.Transport dials in a context detached from the request, so a dial
++	// that the query has given up on must still end on its own.
+ 	transport := &http.Transport{
+ 		DisableCompression: true,
+-		DialContext:        doh.dialer.DialContext,
+-		IdleConnTimeout:    transportDefaultIdleConnTimeout,
++		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
++			ctx, cancel := context.WithTimeout(ctx, dialTimeout)
++			defer cancel()
++			return doh.dialer.DialContext(ctx, network, addr)
++		},
++		IdleConnTimeout:     transportDefaultIdleConnTimeout,
++		TLSHandshakeTimeout: dialTimeout,
+ 	}
+ 
+ 	if doh.url.Scheme == "http" {
 diff --git a/dns/resolver.go b/dns/resolver.go
-index b8742f2..4e80dbe 100644
+index b8742f2..928213f 100644
 --- a/dns/resolver.go
 +++ b/dns/resolver.go
 @@ -3,6 +3,7 @@ package dns
@@ -2251,7 +2419,7 @@ index b8742f2..4e80dbe 100644
  	}
  
  	return
-@@ -391,12 +406,18 @@ func (r *Resolver) Invalid() bool {
+@@ -391,6 +406,9 @@ func (r *Resolver) Invalid() bool {
  }
  
  func (r *Resolver) ClearCache() {
@@ -2261,16 +2429,31 @@ index b8742f2..4e80dbe 100644
  	if r != nil && r.cache != nil {
  		r.cache.Clear()
  	}
- }
+@@ -398,6 +416,13 @@ func (r *Resolver) ClearCache() {
  
  func (r *Resolver) ResetConnection() {
-+	for _, scoped := range r.scopedResolvers() {
-+		scoped.ResetConnection()
-+	}
  	if r != nil {
++		// The network changed: lookups still in flight went out on the old network and may never be
++		// answered. Forget them before resetting the clients, which can block (DoH waits for clientMu),
++		// so new requests start a fresh lookup right away instead of joining the old ones.
++		r.group.Reset()
++		for _, scoped := range r.scopedResolvers() {
++			scoped.ResetConnection()
++		}
  		for _, c := range r.main {
  			c.ResetConnection()
-@@ -469,6 +490,7 @@ type Policy struct {
+ 		}
+@@ -407,6 +432,9 @@ func (r *Resolver) ResetConnection() {
+ 		if dr := r.defaultResolver; dr != nil {
+ 			dr.ResetConnection()
+ 		}
++		// Forget them again after: a lookup that started while the clients were being reset may be using
++		// a connection from before the change, and requests made after ResetConnection must not join it.
++		r.group.Reset()
+ 	}
+ }
+ 
+@@ -469,6 +497,7 @@ type Policy struct {
  }
  
  type Config struct {
@@ -2278,7 +2461,7 @@ index b8742f2..4e80dbe 100644
  	Main, Fallback       []NameServer
  	Default              []NameServer
  	ProxyServer          []NameServer
-@@ -516,16 +538,22 @@ func (rs Resolvers) ResetConnection() {
+@@ -516,16 +545,22 @@ func (rs Resolvers) ResetConnection() {
  }
  
  func NewResolverFromClient(client dnsClient) *Resolver {
@@ -2306,7 +2489,7 @@ index b8742f2..4e80dbe 100644
  		cache:       config.newCache(),
  		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
  	}
-@@ -550,7 +578,7 @@ func NewResolver(config Config) (rs Resolvers) {
+@@ -550,7 +585,7 @@ func NewResolver(config Config) (rs Resolvers) {
  			if dc != nil { // reuse raw transport, re-wrap the client
  				dc = rewrapClient(dc, ns.Params)
  			} else { // no reusable transport: build from scratch
@@ -2404,6 +2587,40 @@ index 0a0c6e4..857d1f2 100644
  		case "tailscale":
  			c = newTailscaleClient(s.Addr)
  		case "easytier":
+diff --git a/go.mod b/go.mod
+index 13e8403..d57c28c 100644
+--- a/go.mod
++++ b/go.mod
+@@ -45,8 +45,8 @@ require (
+ 	github.com/metacubex/smux v0.0.0-20260105030934-d0c8756d3141
+ 	github.com/metacubex/ssh v0.1.0
+ 	github.com/metacubex/tailscale v0.0.0-20260821153257-ff0ecd818181
+-	github.com/metacubex/tfo-go v0.0.0-20260623020846-376a77860b8c
+-	github.com/metacubex/tls v0.1.8
++	github.com/metacubex/tfo-go v0.0.0-20261223020103-e3b22b78be54
++	github.com/metacubex/tls v0.1.9
+ 	github.com/metacubex/utls v1.8.8
+ 	github.com/metacubex/wireguard-go v0.0.0-20250820062549-a6cecdd7f57f
+ 	github.com/metacubex/zerotier-go v0.0.0-20260813124750-13fa6f45da5f
+diff --git a/go.sum b/go.sum
+index c40bc48..c614f5c 100644
+--- a/go.sum
++++ b/go.sum
+@@ -177,10 +177,10 @@ github.com/metacubex/tailscale v0.0.0-20260821153257-ff0ecd818181 h1:hWsSSzuCHe+
+ github.com/metacubex/tailscale v0.0.0-20260821153257-ff0ecd818181/go.mod h1:fMMYScJPYt8Ss3D4VhontA2uV2N9NPZbbXsPP6LgQeo=
+ github.com/metacubex/tailscale-wireguard-go v0.0.0-20260725073821-e61ab99cede2 h1:nKyLVJEU4jsLVx+rdqbDUbEKTX/Sdu161AeVoZC9tlY=
+ github.com/metacubex/tailscale-wireguard-go v0.0.0-20260725073821-e61ab99cede2/go.mod h1:W00EeoPdd2jbV3+ZUa0m2b7FdKx5B1LFsXvEpy7cToQ=
+-github.com/metacubex/tfo-go v0.0.0-20260623020846-376a77860b8c h1:+2C1UshSLzaogLY/IDz1XhOLxjhs3rkhVHB4eCN9Zto=
+-github.com/metacubex/tfo-go v0.0.0-20260623020846-376a77860b8c/go.mod h1:l9oLnLoEXyGZ5RVLsh7QCC5XsouTUyKk4F2nLm2DHLw=
+-github.com/metacubex/tls v0.1.8 h1:BHF2payjtxC7wdR3tnq8vl3FAgEQB6/pPjP2tJNTsP4=
+-github.com/metacubex/tls v0.1.8/go.mod h1:0XeVdL0cBw+8i5Hqy3lVeP9IyD/LFTq02ExvHM6rzEM=
++github.com/metacubex/tfo-go v0.0.0-20261223020103-e3b22b78be54 h1:q2YKMXxFNHbdlhKW1M53j/YOcDqIkzgKjNco41gtKco=
++github.com/metacubex/tfo-go v0.0.0-20261223020103-e3b22b78be54/go.mod h1:l9oLnLoEXyGZ5RVLsh7QCC5XsouTUyKk4F2nLm2DHLw=
++github.com/metacubex/tls v0.1.9 h1:pcHJSwFeHNswF96Z5RQW+j5cmwI2AYPdsNumK6JJSls=
++github.com/metacubex/tls v0.1.9/go.mod h1:0XeVdL0cBw+8i5Hqy3lVeP9IyD/LFTq02ExvHM6rzEM=
+ github.com/metacubex/utls v1.8.8 h1:7fiMYahL+tT1I/vG1MWidv88r/3A5NnPrurjzApZGyQ=
+ github.com/metacubex/utls v1.8.8/go.mod h1:kncGGVhFaoGn5M3pFe3SXhZCzsbCJayNOH4UEqTKTko=
+ github.com/metacubex/wazero v0.0.0-20260628025728-9ae6bdcf2a7d h1:UMFI+kdp0jA8s9tC7oul0pWeTW6s8lnm0dD5PT+RY14=
 diff --git a/hub/executor/application_dns_test.go b/hub/executor/application_dns_test.go
 new file mode 100644
 index 0000000..cb4ed8f
@@ -3155,6 +3372,103 @@ index 0000000..a519c30
 +		}
 +	}
 +}
+diff --git a/rules/common/domain.go b/rules/common/domain.go
+index 4ab1f68..07065e8 100644
+--- a/rules/common/domain.go
++++ b/rules/common/domain.go
+@@ -17,7 +17,8 @@ func (d *Domain) RuleType() C.RuleType {
+ }
+ 
+ func (d *Domain) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, string) {
+-	return metadata.RuleHost() == d.domain, d.adapter
++	domain := strings.ToLower(metadata.RuleHost())
++	return domain == d.domain, d.adapter
+ }
+ 
+ func (d *Domain) Adapter() string {
+diff --git a/rules/common/domain_keyword.go b/rules/common/domain_keyword.go
+index 5c7e9d3..735c373 100644
+--- a/rules/common/domain_keyword.go
++++ b/rules/common/domain_keyword.go
+@@ -17,7 +17,7 @@ func (dk *DomainKeyword) RuleType() C.RuleType {
+ }
+ 
+ func (dk *DomainKeyword) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, string) {
+-	domain := metadata.RuleHost()
++	domain := strings.ToLower(metadata.RuleHost())
+ 	return strings.Contains(domain, dk.keyword), dk.adapter
+ }
+ 
+diff --git a/rules/common/domain_regex.go b/rules/common/domain_regex.go
+index de1662f..4bba4aa 100644
+--- a/rules/common/domain_regex.go
++++ b/rules/common/domain_regex.go
+@@ -2,6 +2,7 @@ package common
+ 
+ import (
+ 	C "github.com/metacubex/mihomo/constant"
++	"strings"
+ 
+ 	"github.com/dlclark/regexp2"
+ )
+@@ -17,7 +18,7 @@ func (dr *DomainRegex) RuleType() C.RuleType {
+ }
+ 
+ func (dr *DomainRegex) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, string) {
+-	domain := metadata.RuleHost()
++	domain := strings.ToLower(metadata.RuleHost())
+ 	match, _ := dr.regex.MatchString(domain)
+ 	return match, dr.adapter
+ }
+diff --git a/rules/common/domain_suffix.go b/rules/common/domain_suffix.go
+index bf66b90..c23e471 100644
+--- a/rules/common/domain_suffix.go
++++ b/rules/common/domain_suffix.go
+@@ -17,7 +17,7 @@ func (ds *DomainSuffix) RuleType() C.RuleType {
+ }
+ 
+ func (ds *DomainSuffix) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, string) {
+-	domain := metadata.RuleHost()
++	domain := strings.ToLower(metadata.RuleHost())
+ 	return strings.HasSuffix(domain, "."+ds.suffix) || domain == ds.suffix, ds.adapter
+ }
+ 
+diff --git a/rules/common/domain_wildcard.go b/rules/common/domain_wildcard.go
+index 69e70fc..472ca33 100644
+--- a/rules/common/domain_wildcard.go
++++ b/rules/common/domain_wildcard.go
+@@ -18,7 +18,8 @@ func (dw *DomainWildcard) RuleType() C.RuleType {
+ }
+ 
+ func (dw *DomainWildcard) Match(metadata *C.Metadata, _ C.RuleMatchHelper) (bool, string) {
+-	return wildcard.Match(dw.pattern, metadata.RuleHost()), dw.adapter
++	domain := strings.ToLower(metadata.RuleHost())
++	return wildcard.Match(dw.pattern, domain), dw.adapter
+ }
+ 
+ func (dw *DomainWildcard) Adapter() string {
+diff --git a/rules/common/geosite.go b/rules/common/geosite.go
+index 58e0217..9e7a11b 100644
+--- a/rules/common/geosite.go
++++ b/rules/common/geosite.go
+@@ -2,6 +2,7 @@ package common
+ 
+ import (
+ 	"fmt"
++	"strings"
+ 
+ 	"github.com/metacubex/mihomo/component/geodata"
+ 	_ "github.com/metacubex/mihomo/component/geodata/memconservative"
+@@ -23,7 +24,8 @@ func (gs *GEOSITE) RuleType() C.RuleType {
+ }
+ 
+ func (gs *GEOSITE) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, string) {
+-	return gs.MatchDomain(metadata.RuleHost()), gs.adapter
++	domain := strings.ToLower(metadata.RuleHost())
++	return gs.MatchDomain(domain), gs.adapter
+ }
+ 
+ // MatchDomain implements C.DomainMatcher
 diff --git a/rules/parser.go b/rules/parser.go
 index 474d01e..f9e3cf2 100644
 --- a/rules/parser.go
@@ -3168,6 +3482,20 @@ index 474d01e..f9e3cf2 100644
  	case "DOMAIN":
  		parsed = RC.NewDomain(payload, target)
  	case "DOMAIN-SUFFIX":
+diff --git a/rules/provider/domain_strategy.go b/rules/provider/domain_strategy.go
+index 567b08e..a2383e3 100644
+--- a/rules/provider/domain_strategy.go
++++ b/rules/provider/domain_strategy.go
+@@ -24,7 +24,8 @@ func (d *domainStrategy) Behavior() P.RuleBehavior {
+ }
+ 
+ func (d *domainStrategy) Match(metadata *C.Metadata, helper C.RuleMatchHelper) bool {
+-	return d.domainSet != nil && d.domainSet.Has(metadata.RuleHost())
++	domain := strings.ToLower(metadata.RuleHost())
++	return d.domainSet != nil && d.domainSet.Has(domain)
+ }
+ 
+ func (d *domainStrategy) Count() int {
 diff --git a/rules/provider/ipcidr_strategy.go b/rules/provider/ipcidr_strategy.go
 index 78a56cb..4c70f80 100644
 --- a/rules/provider/ipcidr_strategy.go
@@ -3225,6 +3553,23 @@ index 0000000..4beeba6
 +		})
 +	}
 +}
+diff --git a/transport/xhttp/browser.go b/transport/xhttp/browser.go
+index 9a8f7f1..1c4c769 100644
+--- a/transport/xhttp/browser.go
++++ b/transport/xhttp/browser.go
+@@ -18,7 +18,11 @@ func ChromeVersion() int {
+ 	var timeStart int64 = time.Date(2026, 1, 13, 0, 0, 0, 0, time.UTC).Unix() / 86400
+ 	var timeCurrent int64 = time.Now().Unix() / 86400
+ 	var timeDiff int = int((timeCurrent - timeStart - 35)) - int(math.Floor(math.Pow(randv2.Float64(), 2)*105))
+-	return startVersion + (timeDiff / 35) // It's 31.15 currently.
++	var version int = startVersion + (timeDiff / 35) // It's 31.15 currently.
++	if version < startVersion {
++		return startVersion
++	}
++	return version
+ }
+ 
+ var safariMinorMap [25]int = [25]int{0, 0, 0, 1, 1,
 diff --git a/tunnel/application_dns_test.go b/tunnel/application_dns_test.go
 new file mode 100644
 index 0000000..177fa69

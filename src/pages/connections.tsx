@@ -64,9 +64,10 @@ const ORDER_OPTIONS = [
     id: 'default',
     labelKey: 'connections.components.order.default',
     fn: (list: IConnectionsItem[]) =>
-      list.sort(
-        (a, b) => getConnectionStartTime(b) - getConnectionStartTime(a),
-      ),
+      list
+        .map((item) => ({ item, startTime: getConnectionStartTime(item) }))
+        .sort((a, b) => b.startTime - a.startTime)
+        .map(({ item }) => item),
   },
   {
     id: 'uploadSpeed',
@@ -187,6 +188,10 @@ const ConnectionsPage = () => {
   )
 
   const detailRef = useRef<ConnectionDetailRef>(null!)
+  const filterConnRef = useRef(filterConn)
+  filterConnRef.current = filterConn
+  const connectionsTypeRef = useRef(connectionsType)
+  connectionsTypeRef.current = connectionsType
 
   const selectConnectionsType = useCallback(
     (type: 'active' | 'closed') => {
@@ -198,15 +203,15 @@ const ConnectionsPage = () => {
     [connectionsType],
   )
 
-  const showDetailById = useCallback(
-    (id: string) => {
-      const connection = filterConn.find((item) => item.id === id)
-      if (connection) {
-        detailRef.current?.open(connection, connectionsType === 'closed')
-      }
-    },
-    [connectionsType, filterConn],
-  )
+  const showDetailById = useCallback((id: string) => {
+    const connection = filterConnRef.current.find((item) => item.id === id)
+    if (connection) {
+      detailRef.current?.open(
+        connection,
+        connectionsTypeRef.current === 'closed',
+      )
+    }
+  }, [])
 
   const onCloseAll = useLockFn(async () => {
     if (applicationFilter) await disconnectApplicationConnections(filterConn)

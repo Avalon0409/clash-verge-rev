@@ -22,6 +22,7 @@ use anyhow::Result;
 use smartstring::alias::String;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 use std::time::Duration;
 use tauri::{
     AppHandle, Wry,
@@ -42,7 +43,11 @@ const TRAY_CLICK_DEBOUNCE_MS: u64 = 300;
 pub const TRAY_ID: &str = "clash-verge-rev-tray";
 
 #[derive(Clone, Copy)]
-struct TrayMenuOptions {
+struct TrayMenuOptions<'a> {
+    mode: &'a str,
+    system_proxy_enabled: bool,
+    tun_mode_enabled: bool,
+    tun_mode_available: bool,
     is_lightweight_mode: bool,
     include_proxy_groups: bool,
 }
@@ -223,8 +228,8 @@ impl Tray {
         };
 
         let verge = Config::verge().await.latest_arc();
-        let system_proxy = verge.enable_system_proxy.as_ref().unwrap_or(&false);
-        let tun_mode = verge.enable_tun_mode.as_ref().unwrap_or(&false);
+        let system_proxy = verge.enable_system_proxy.unwrap_or(false);
+        let tun_mode = verge.enable_tun_mode.unwrap_or(false);
         let tun_mode_available = crate::core::runstate::RUN_STATE.state().tun_capable();
         let mode = {
             Config::clash()
@@ -236,25 +241,55 @@ impl Tray {
                 .unwrap_or("rule")
                 .to_owned()
         };
-        let profiles_config = Config::profiles().await;
-        let profiles_arc = profiles_config.latest_arc();
-        let profiles_preview = profiles_arc.profiles_preview().unwrap_or_default();
-        let is_lightweight_mode = is_in_lightweight_mode();
+        let fetch_proxy_groups =
+            include_proxy_groups && verge.tray_proxy_groups_display_mode.as_deref() != Some("disable");
 
-        let (menu, latency_items) = create_tray_menu(
-            app_handle,
-            Some(mode.as_str()),
-            *system_proxy,
-            *tun_mode,
-            tun_mode_available,
-            profiles_preview,
-            TrayMenuOptions {
-                is_lightweight_mode,
-                include_proxy_groups,
-            },
-        )
-        .await?;
-        tray.set_menu(Some(menu))?;
+        // Proxy data must remain optional so a stopped Core cannot roll back unrelated settings.
+        let proxy_view = if fetch_proxy_groups {
+            tokio::time::timeout(
+                Duration::from_millis(1000),
+                cmd::proxy::proxy_view(Some(Duration::from_millis(750))),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+        } else {
+            None
+        };
+
+        let verge_settings = if fetch_proxy_groups {
+            Config::verge().await.latest_arc()
+        } else {
+            verge
+        };
+
+        let profiles_config = Config::profiles().await.latest_arc();
+
+        let is_lightweight_mode = is_in_lightweight_mode();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let dispatch_handle = app_handle.clone();
+        app_handle.run_on_main_thread(move || {
+            let result = create_tray_menu(
+                &dispatch_handle,
+                TrayMenuOptions {
+                    mode: &mode,
+                    system_proxy_enabled: system_proxy,
+                    tun_mode_enabled: tun_mode,
+                    tun_mode_available,
+                    is_lightweight_mode,
+                    include_proxy_groups,
+                },
+                &verge_settings,
+                &profiles_config,
+                proxy_view,
+            )
+            .and_then(|(menu, items)| {
+                tray.set_menu(Some(menu))?;
+                Ok(items)
+            });
+            let _ = tx.send(result);
+        })?;
+        let latency_items = rx.await??;
         let groups: Vec<_> = latency_items.keys().cloned().collect();
         *self.latency_items.lock() = latency_items;
         for group in groups {
@@ -434,11 +469,14 @@ impl Tray {
         let tun_text = clash_verge_i18n::t!("tray.tooltip.tun");
         let profile_text = clash_verge_i18n::t!("tray.tooltip.profile");
 
-        let v = env!("CARGO_PKG_VERSION");
-        let reassembled_version = v.split_once('+').map_or_else(
-            || v.into(),
-            |(main, rest)| format!("{main}+{}", rest.split('.').next().unwrap_or("")),
-        );
+        static VERSION: LazyLock<String> = LazyLock::new(|| {
+            let v = env!("CARGO_PKG_VERSION");
+            v.split_once('+').map_or_else(
+                || v.into(),
+                |(main, rest)| format!("{main}+{}", rest.split('.').next().unwrap_or("")).into(),
+            )
+        });
+        let reassembled_version = VERSION.as_str();
 
         let tooltip = format!(
             "Clash Verge {}\n{}: {}\n{}: {}\n{}: {}",
@@ -542,12 +580,11 @@ fn create_hotkeys(hotkeys: &Option<Vec<String>>) -> HashMap<&str, &str> {
                     let mut parts = item.split(',');
                     match (parts.next(), parts.next()) {
                         (Some(func), Some(key)) => {
-                            // 托盘菜单中的 `accelerator` 属性，在 Linux/Windows 中都不支持小键盘按键的解析
-                            if key.to_uppercase().contains("NUMPAD") {
-                                None
-                            } else {
-                                Some((func, key))
-                            }
+                            // Windows reports the Win modifier as CMD, which the tray cannot bind.
+                            let uppercase_key = key.to_uppercase();
+                            let unsupported =
+                                uppercase_key.contains("NUMPAD") || (cfg!(windows) && uppercase_key.contains("CMD"));
+                            if unsupported { None } else { Some((func, key)) }
                         }
                         _ => None,
                     }
@@ -784,40 +821,15 @@ fn create_proxy_menu_item(
     Ok((proxies_submenu, inline_proxy_items))
 }
 
-async fn create_tray_menu(
+fn create_tray_menu(
     app_handle: &AppHandle,
-    mode: Option<&str>,
-    system_proxy_enabled: bool,
-    tun_mode_enabled: bool,
-    tun_mode_available: bool,
-    profiles_preview: Vec<IProfilePreview<'_>>,
-    options: TrayMenuOptions,
+    options: TrayMenuOptions<'_>,
+    verge_settings: &IVerge,
+    profiles_config: &crate::config::IProfiles,
+    proxy_view: Option<ProxyViewV1>,
 ) -> Result<(tauri::menu::Menu<Wry>, HashMap<std::string::String, LatencyMenuItem>)> {
-    let current_proxy_mode = mode.unwrap_or("");
-
-    let mut verge_settings = Config::verge().await.latest_arc();
-    let fetch_proxy_groups =
-        options.include_proxy_groups && verge_settings.tray_proxy_groups_display_mode.as_deref() != Some("disable");
-
-    // Proxy data must remain optional so a stopped Core cannot roll back unrelated settings.
-    let proxy_view = if fetch_proxy_groups {
-        tokio::time::timeout(
-            Duration::from_millis(1000),
-            cmd::proxy::proxy_view(Some(Duration::from_millis(750))),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-    } else {
-        None
-    };
-
-    if fetch_proxy_groups {
-        verge_settings = Config::verge().await.latest_arc();
-    }
-
-    let profiles_config = Config::profiles().await.latest_arc();
-
+    let current_proxy_mode = options.mode;
+    let profiles_preview = profiles_config.profiles_preview().unwrap_or_default();
     let tray_proxy_groups_display_mode = verge_settings
         .tray_proxy_groups_display_mode
         .as_deref()
@@ -911,8 +923,8 @@ async fn create_tray_menu(
             proxy_view,
             &mut latency_items,
             &texts,
-            &verge_settings,
-            &profiles_config,
+            verge_settings,
+            profiles_config,
         );
 
         match tray_proxy_groups_display_mode {
@@ -929,7 +941,7 @@ async fn create_tray_menu(
         MenuIds::SYSTEM_PROXY,
         &texts.system_proxy,
         true,
-        system_proxy_enabled,
+        options.system_proxy_enabled,
         hotkeys.get("toggle_system_proxy").copied(),
     )?;
 
@@ -937,8 +949,8 @@ async fn create_tray_menu(
         app_handle,
         MenuIds::TUN_MODE,
         &texts.tun_mode,
-        tun_mode_available,
-        tun_mode_enabled,
+        options.tun_mode_available,
+        options.tun_mode_enabled,
         hotkeys.get("toggle_tun_mode").copied(),
     )?;
 

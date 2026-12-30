@@ -60,6 +60,23 @@ const ProxyGroupsChain = lazy(() =>
   })),
 )
 
+const SCROLL_POSITIONS_KEY = 'proxy-scroll-positions'
+type ScrollPositions = Record<string, number>
+let scrollPositionsCache: ScrollPositions | undefined
+
+// Scroll handling runs per frame and is throttled to 500ms writes; keep the
+// parsed object so saves do not re-read and re-parse localStorage each time.
+const readScrollPositions = (): ScrollPositions | undefined => {
+  if (scrollPositionsCache) return scrollPositionsCache
+  try {
+    const raw = localStorage.getItem(SCROLL_POSITIONS_KEY)
+    if (raw) scrollPositionsCache = JSON.parse(raw) as ScrollPositions
+  } catch (e) {
+    console.error('Error restoring scroll position:', e)
+  }
+  return scrollPositionsCache
+}
+
 function useStableCallback<T extends (...args: any[]) => any>(fn: T): T {
   const ref = useRef(fn)
   ref.current = fn
@@ -147,13 +164,12 @@ function useProxyRenderState(
 
   const saveScrollPosition = useCallback(
     (scrollTop: number) => {
-      const scrollPositions = localStorage.getItem('proxy-scroll-positions')
-        ? JSON.parse(localStorage.getItem('proxy-scroll-positions') ?? '{}')
-        : {}
+      const scrollPositions = readScrollPositions() ?? {}
       scrollPositions[scrollPositionKey] = scrollTop
+      scrollPositionsCache = scrollPositions
       try {
         localStorage.setItem(
-          'proxy-scroll-positions',
+          SCROLL_POSITIONS_KEY,
           JSON.stringify(scrollPositions),
         )
       } catch (e) {
@@ -164,15 +180,10 @@ function useProxyRenderState(
   )
 
   const getScrollPosition = useCallback(() => {
-    try {
-      const savedPositions = localStorage.getItem('proxy-scroll-positions')
-      if (savedPositions) {
-        const positions = JSON.parse(savedPositions)
-        const savedPosition = positions[scrollPositionKey]
-        return savedPosition ?? 0
-      }
-    } catch (e) {
-      console.error('Error restoring scroll position:', e)
+    const savedPositions = readScrollPositions()
+    if (savedPositions) {
+      const savedPosition = savedPositions[scrollPositionKey]
+      return savedPosition ?? 0
     }
   }, [scrollPositionKey])
 
@@ -458,14 +469,16 @@ function NormalProxyGroups(props: { mode: string }) {
     }
   }, [handleScroll])
 
-  const { handleProxyGroupChange } = useProxySelection({
-    onSuccess: () => {
-      onProxies()
-    },
-    onError: (error) => {
+  const onSelectionError = useCallback(
+    (error: unknown) => {
       console.error('代理切换失败', error)
       onProxies()
     },
+    [onProxies],
+  )
+  const { handleProxyGroupChange } = useProxySelection({
+    onSuccess: onProxies,
+    onError: onSelectionError,
   })
 
   const handleChangeProxy = useCallback(
